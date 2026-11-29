@@ -231,6 +231,8 @@ const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
+    // AMD fork: who upscales. AUTO is AMD FSR 4.1.1 on a Radeon, DLSS elsewhere (play.rs).
+    Item { var: "VICTORY_MENU_UPSCALER", label: "UPSCALER", values: &[("auto", "AUTO"), ("fsr4", "AMD FSR 4.1.1"), ("dlss", "NVIDIA DLSS")], live: false },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
@@ -262,6 +264,8 @@ const ITEMS: &[Item] = &[
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
+    // AMD FSR 4.1.1's RCAS sharpening (`fidelityfx::pc`): unset, what the game asks.
+    Item { var: "VICTORY_FSR_SHARPNESS", label: "FSR 4 SHARPNESS", values: &[("", "AS THE GAME"), ("0", "OFF"), ("0.25", "LOW"), ("0.5", "MEDIUM"), ("0.8", "HIGH")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
@@ -304,10 +308,20 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
             "MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.",
         ],
+        "VICTORY_MENU_UPSCALER" => [
+            "WHO UPSCALES THE PICTURE: AMD FSR 4.1.1 (RADEON RX 6000",
+            "AND LATER, BEST ON RX 7000/9000) OR NVIDIA DLSS (RTX).",
+            "AUTO: FSR 4.1.1 ON A RADEON. THE DLSS LINE SETS THE MODE.",
+        ],
+        "VICTORY_FSR_SHARPNESS" => [
+            "AMD FSR 4.1.1 SHARPENING (RCAS) AFTER THE UPSCALING.",
+            "AS THE GAME: WHAT THE GAME ASKS. HIGHER IS CRISPER,",
+            "BUT CAN SHOW HALOS. ONLY WITH UPSCALER AMD FSR 4.1.1.",
+        ],
         DLSS => [
-            "NVIDIA DLSS: THE GAME DRAWS A SMALLER PICTURE AND DLSS",
-            "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
-            "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
+            "THE UPSCALING MODE: THE GAME DRAWS A SMALLER PICTURE AND",
+            "DLSS (OR AMD FSR 4.1.1) UPSCALES IT. QUALITY LOOKS BEST,",
+            "PERFORMANCE IS FASTER. OFF: AS THE GAME DRAWS IT.",
         ],
         FRAMEGEN => [
             "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
@@ -316,8 +330,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_MENU_FG_TYPE" => [
             "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
-            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
-            "YOUR CARD RUNS.",
+            "AMD FSR 3 (2X ONLY). WITH UPSCALER AMD FSR 4.1.1 IT IS",
+            "AMD FRAME GEN: FSR 4 WHERE THE CARD HAS IT, ELSE FSR 3.1.",
         ],
         "VICTORY_MOVIE_GATE" => [
             "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
@@ -1026,6 +1040,7 @@ impl Menu {
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && !streamline_configured
+            && std::env::var("VICTORY_PC_FSR").as_deref() != Ok("1")
         {
             ABOUT_NO_DLSS
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))

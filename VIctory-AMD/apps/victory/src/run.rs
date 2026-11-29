@@ -394,14 +394,25 @@ pub fn run(
     // Series S keeps its established title dimensions. Series X uses the
     // existing startup scale patch only when the host upscaler passed preflight.
     let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
+    // AMD FSR 4.1.1 (the PC FidelityFX upscaler) takes any render and output size, as DLSS
+    // does: the title's FidelityFX path is kept for it at the mode asked. (Before, it was
+    // counted as the title's own shipping FSR4, which takes the Series S sizes only, so on
+    // Series X the path was left out and the PC upscaler was never handed a dispatch.)
     let (upscaler, changed) = upscaler_mode(
         available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
-        available.dlss,
+        available.dlss || pc_fsr,
         asked.series_s,
         asked.mode,
     );
     if pc_fsr {
-        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+        println!(
+            "upscaling      AMD FSR {} (PC FidelityFX upscaler, {} mode); FSR frame generation {}",
+            std::env::var("VICTORY_FSR_UPSCALER_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| victory_hle::modules::fidelityfx::PC_FSR_VERSION.to_owned()),
+            asked.mode.name(),
+            if pc_fg4 { "requested" } else { "off" }
+        );
+    } else if std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1") && execute {
+        println!("upscaling      AMD FSR 4 asked, not available (amd_fidelityfx_upscaler_dx12.dll missing or refused: run `victory get-fsr`; see the log)");
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");

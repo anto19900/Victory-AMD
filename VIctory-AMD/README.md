@@ -1,3 +1,12 @@
+# VIctory-AMD (AMD FSR 4.1.1)
+
+> **This copy adds AMD FSR 4.1.1 upscaling for AMD Radeon cards** (RX 7900 XT /
+> XTX and other RDNA 2-4 cards): `victory.exe play --upscaler fsr4`, or just
+> `victory.exe play` on a Radeon. `victory.exe get-fsr` / `Get-AMD-FSR.cmd`
+> fetch AMD's signed FSR 4.1.1 upscaler (FidelityFX SDK v2.3.0). Details, in
+> Italian: [README-AMD.md](README-AMD.md). Everything below is the original
+> VIctory-NVIDIA README.
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went

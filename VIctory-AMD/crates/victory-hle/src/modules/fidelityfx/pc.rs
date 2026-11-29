@@ -1,5 +1,19 @@
 //! Host FidelityFX upscaling, adapted from Marvisak/VIctory PR #2751
 //! (GPL-3.0-or-later). Enabled explicitly and independent of DLSS.
+//!
+//! The AMD fork (VIctory-AMD) pins the upscaler to **AMD FSR 4.1.1**, the ML
+//! upscaler of FidelityFX SDK v2.3.0, which AMD ships with an FP8 model for
+//! Radeon RX 9000 (RDNA 4) and an INT8 model for Radeon RX 7000 (RDNA 3, e.g.
+//! the RX 7900 XT / XTX) and RX 6000 (RDNA 2). The SDK's loader picks the
+//! newest provider the card runs unless told otherwise, so every context the
+//! title makes is created with an `ffxOverrideVersion` naming the 4.1.1
+//! provider found at [`init`]:
+//!
+//! - `VICTORY_FSR_UPSCALER_VERSION`: the provider wanted (default `4.1.1`).
+//!   Not offered: the newest of the same major (4.x), else the SDK's default,
+//!   with a warning. `default` (or `auto`) leaves the choice to the SDK.
+//! - `VICTORY_FSR_SHARPNESS`: `0` turns AMD's RCAS sharpening off, a value in
+//!   (0, 1] turns it on at that strength; unset keeps what the title asks.
 
 use super::*;
 use std::ffi::CStr;
@@ -13,8 +27,81 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 const UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 const GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (ffx_api.h).
+const OVERRIDE_VERSION: u64 = 5;
+/// `FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION` (ffx_api.h).
+const GET_PROVIDER_VERSION: u64 = 6;
 const QUERY_MEMORY_USAGE: u64 = 0x1_0009;
 const NO_PROVIDER: u32 = 4;
+
+/// The FSR upscaler this fork asks for unless `VICTORY_FSR_UPSCALER_VERSION` says otherwise.
+pub(super) const WANTED_VERSION: &str = "4.1.1";
+
+#[repr(C)]
+struct ProviderOverride {
+    header: Header,
+    id: u64,
+}
+
+#[repr(C)]
+struct ProviderVersion {
+    header: Header,
+    id: u64,
+    name: *const std::ffi::c_char,
+}
+
+const _: () = assert!(size_of::<ProviderOverride>() == 24);
+const _: () = assert!(size_of::<ProviderVersion>() == 32);
+
+/// `VICTORY_FSR_UPSCALER_VERSION`: `Some(version)` to pin, `None` for the SDK's default.
+fn wanted_version() -> Option<String> {
+    match std::env::var("VICTORY_FSR_UPSCALER_VERSION") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "default" | "auto" | "newest") => None,
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
+        _ => Some(WANTED_VERSION.to_owned()),
+    }
+}
+
+/// A version name as numbers (`"4.1.1"` -> `[4, 1, 1]`); `None` if it is not one.
+fn numbers(name: &str) -> Option<Vec<u32>> {
+    let parts: Option<Vec<u32>> = name.trim().split('.').map(|p| p.parse().ok()).collect();
+    parts.filter(|p| !p.is_empty())
+}
+
+/// The provider to pin among those the card `offered` (id, version name) for `wanted`:
+/// the exact one, else the newest of the same major version; `None`: the SDK's default.
+/// The `bool` is whether it is the exact one asked for.
+pub(super) fn pick_provider(wanted: &str, offered: &[(u64, String)]) -> Option<(u64, String, bool)> {
+    if let Some((id, name)) = offered.iter().find(|(id, name)| *id != 0 && name.trim() == wanted.trim()) {
+        return Some((*id, name.clone(), true));
+    }
+    let major = numbers(wanted)?.first().copied()?;
+    offered
+        .iter()
+        .filter(|(id, _)| *id != 0)
+        .filter_map(|(id, name)| Some((numbers(name)?, *id, name)))
+        .filter(|(n, ..)| n.first() == Some(&major))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, id, name)| (id, name.clone(), false))
+}
+
+/// `VICTORY_FSR_SHARPNESS`: `Some(None)` off, `Some(Some(x))` on at `x`, `None` the title's own.
+fn sharpness_override() -> Option<Option<f32>> {
+    static VALUE: OnceLock<Option<Option<f32>>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let v = std::env::var("VICTORY_FSR_SHARPNESS").ok()?;
+        let x: f32 = v.trim().parse().ok().filter(|x: &f32| x.is_finite())?;
+        Some((x > 0.0).then_some(x.min(1.0)))
+    })
+}
+
+/// The FSR upscaler version that made the last context (for the start's notice and the log).
+static ACTIVE_VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+/// The FSR upscaler version in use, once the title made its first context.
+pub(super) fn active_version() -> Option<String> {
+    ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 #[repr(C)]
 struct Versions {
@@ -48,6 +135,8 @@ struct Api {
     query: Call,
     dispatch: Call,
     device: usize,
+    /// The provider every context is made with (`ffxOverrideVersion`), and its name.
+    provider: Option<(u64, String)>,
 }
 
 static API: OnceLock<Api> = OnceLock::new();
@@ -105,8 +194,10 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
             query: std::mem::transmute::<*const (), Call>(export(c"ffxQuery")?),
             dispatch: std::mem::transmute::<*const (), Call>(export(c"ffxDispatch")?),
             device: device_ptr as usize,
+            provider: None,
         }
     };
+    let mut api = api;
     let mut count = 0;
     let mut versions = Versions {
         header: Header {
@@ -123,14 +214,58 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
     if unsafe { (api.query)(null_mut(), &mut versions.header) } != OK || count == 0 {
         return Err("the selected device exposes no PC FidelityFX upscaler".to_owned());
     }
+    // The second call names them: id and version ("4.1.1", "3.1.5", "2.3.4" in SDK v2.3.0).
+    let mut offered = Vec::new();
+    if (1..=64).contains(&count) {
+        let mut ids = vec![0u64; count as usize];
+        let mut names = vec![null::<std::ffi::c_char>(); count as usize];
+        versions.ids = ids.as_mut_ptr();
+        versions.names = names.as_mut_ptr();
+        // SAFETY: both arrays have room for `count` entries, as the query was told.
+        if unsafe { (api.query)(null_mut(), &mut versions.header) } == OK {
+            for (id, name) in ids.into_iter().zip(names).take((count as usize).min(64)) {
+                if !name.is_null() {
+                    // SAFETY: the SDK returns static, nul-terminated version names.
+                    offered.push((id, unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+    match wanted_version() {
+        Some(wanted) => match pick_provider(&wanted, &offered) {
+            Some((id, name, exact)) => {
+                if exact {
+                    tracing::info!(version = %name, offered = ?names, "AMD FSR upscaling: provider {name} pinned for every context");
+                } else {
+                    tracing::warn!(wanted = %wanted, version = %name, offered = ?names, "AMD FSR upscaling: the provider asked for is not offered on this card; using the newest of the same major version");
+                }
+                api.provider = Some((id, name));
+            }
+            None => tracing::warn!(wanted = %wanted, offered = ?names, "AMD FSR upscaling: no FSR {wanted} provider on this card (FSR 4 needs a Radeon RX 6000 or later and a recent driver); the SDK picks its default"),
+        },
+        None => tracing::info!(offered = ?names, "AMD FSR upscaling: the SDK picks the provider (VICTORY_FSR_UPSCALER_VERSION=default)"),
+    }
     let _ = API.set(api);
     tracing::info!(count, dll = %path.display(), "PC FidelityFX upscaling available");
     Ok(())
 }
 
+/// The provider version a context was made with, as the SDK reports it.
+fn context_version(api: &Api, context: *mut *mut c_void) -> Option<String> {
+    let mut asked = ProviderVersion { header: Header { kind: GET_PROVIDER_VERSION, next: null_mut() }, id: 0, name: null() };
+    // SAFETY: a live context slot and a writable version description.
+    if unsafe { (api.query)(context, &mut asked.header) } != OK || asked.name.is_null() {
+        return None;
+    }
+    // SAFETY: the query returned a static, nul-terminated name.
+    Some(unsafe { CStr::from_ptr(asked.name) }.to_string_lossy().into_owned())
+}
+
 pub(super) fn active() -> bool {
     API.get().is_some()
 }
+
 
 pub(super) fn create(
     context: *mut *mut c_void,
@@ -156,12 +291,31 @@ pub(super) fn create(
     {
         backend.header.next = extension.next;
     }
-    asked.header.next = &raw mut backend.header;
+    // FSR 4.1.1 (or the provider `init` picked) in front of the backend.
+    let mut pinned = ProviderOverride {
+        header: Header { kind: OVERRIDE_VERSION, next: &raw mut backend.header },
+        id: api.provider.as_ref().map_or(0, |(id, _)| *id),
+    };
+    asked.header.next = if api.provider.is_some() { &raw mut pinned.header } else { &raw mut backend.header };
     // SAFETY: the SDK sees a DX12 backend and the context output for this call.
-    let code = unsafe { (api.create)(context, &mut asked.header, memory) };
+    let mut code = unsafe { (api.create)(context, &mut asked.header, memory) };
+    if code != OK && api.provider.is_some() {
+        // A provider the card listed but would not make at these sizes: the SDK's own choice.
+        tracing::warn!(code, version = ?api.provider.as_ref().map(|(_, n)| n), "AMD FSR upscaling: the pinned provider refused the context; retrying with the SDK's default");
+        asked.header.next = &raw mut backend.header;
+        // SAFETY: as above.
+        code = unsafe { (api.create)(context, &mut asked.header, memory) };
+    }
     if code != OK || context.is_null() {
         tracing::warn!(code, render = ?asked.max_render, output = ?asked.max_output, "PC FidelityFX context creation failed");
         return code;
+    }
+    if let Some(version) = context_version(api, context) {
+        let mut active = ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_deref() != Some(version.as_str()) {
+            tracing::info!(version = %version, "AMD FSR upscaling: the title's upscaler runs on FSR {version}");
+            *active = Some(version);
+        }
     }
     // SAFETY: successful creation initialized the output slot.
     let handle = unsafe { *context } as usize;
@@ -244,6 +398,10 @@ impl Dispatch {
     ) -> bool {
         use windows::core::Interface;
         self.0.list = list.as_raw();
+        if let Some(sharpness) = sharpness_override() {
+            self.0.enable_sharpening = u8::from(sharpness.is_some());
+            self.0.sharpness = sharpness.unwrap_or(0.0);
+        }
         for (desc, texture) in self.0.resources.iter_mut().zip(&textures) {
             desc.resource = texture.as_ref().map_or(null_mut(), Interface::as_raw);
         }
@@ -283,4 +441,30 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
         dispatch.record(api, &context, list, textures)
     });
     Some(if queued { OK } else { PARAMETER })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offered(names: &[&str]) -> Vec<(u64, String)> {
+        names.iter().enumerate().map(|(i, n)| (i as u64 + 1, (*n).to_owned())).collect()
+    }
+
+    #[test]
+    fn fsr_4_1_1_is_pinned_when_offered() {
+        // SDK v2.3.0 on a Radeon RX 7900 XT: FSR 4.1.1 (INT8), FSR 3.1.5, FSR 2.3.4.
+        let sdk = offered(&["4.1.1", "3.1.5", "2.3.4"]);
+        assert_eq!(pick_provider("4.1.1", &sdk), Some((1, "4.1.1".to_owned(), true)));
+        // SDK v2.4.0: 4.1.2 in its place, the newest FSR 4 is taken.
+        let newer = offered(&["4.1.2", "3.1.6", "2.3.4"]);
+        assert_eq!(pick_provider("4.1.1", &newer), Some((1, "4.1.2".to_owned(), false)));
+        // A card without FSR 4 (no RDNA 2 or later): the SDK's default.
+        assert_eq!(pick_provider("4.1.1", &offered(&["3.1.5", "2.3.4"])), None);
+        // Asked for FSR 3: that one.
+        assert_eq!(pick_provider("3.1.5", &sdk), Some((2, "3.1.5".to_owned(), true)));
+        // Newest of the major, by numbers not by text.
+        assert_eq!(pick_provider("4.2.0", &offered(&["4.1.10", "4.1.9"])), Some((1, "4.1.10".to_owned(), false)));
+        assert_eq!(pick_provider("nonsense", &sdk), None);
+    }
 }

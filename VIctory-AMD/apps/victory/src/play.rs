@@ -49,6 +49,9 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
+/// AMD FSR 4.1.1 upscaling (the ML upscaler of FidelityFX SDK v2.3.0), loaded by the PC
+/// FidelityFX path (`VICTORY_PC_FSR=1`, `victory_hle::modules::fidelityfx::pc`).
+const FSR4_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
@@ -171,6 +174,9 @@ fn stale_switch(name: &str) -> bool {
 }
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
+/// Who upscales the scene: auto (AMD FSR 4.1.1 on a Radeon, else DLSS where NVIDIA's files
+/// are), NVIDIA DLSS, or AMD FSR 4.1.1 (the PC FidelityFX upscaler).
+const UPSCALERS: [&str; 3] = ["auto", "dlss", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
@@ -225,6 +231,15 @@ pub(crate) struct Play {
     /// `fidelityfx` folder beside this program) and DLSS on, on either console.
     #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
+    /// Who upscales the scene: auto (AMD FSR 4.1.1 on an AMD Radeon card, else
+    /// DLSS where NVIDIA's files are), dlss, or fsr4 (AMD FSR 4.1.1, the
+    /// FidelityFX SDK's ML upscaler: Radeon RX 9000 natively, RX 7000 and
+    /// RX 6000 through AMD's INT8 model). `--dlss` sets its quality mode.
+    #[arg(long, default_value = "auto", value_parser = UPSCALERS)]
+    upscaler: String,
+    /// The game runs on an AMD Radeon card (found at the start, not an option).
+    #[arg(skip)]
+    radeon: bool,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
@@ -384,14 +399,35 @@ fn has_fsr(dir: &Path) -> bool {
     FSR_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
+/// The frame generation files and AMD FSR 4.1.1's upscaler.
+fn has_fsr4(dir: &Path) -> bool {
+    has_fsr(dir) && dir.join(FSR4_UPSCALER).is_file()
+}
+
+/// An AMD Radeon card by its name ("AMD Radeon RX 7900 XT", "Radeon RX 9070 XT"), not an
+/// integrated one named only "AMD Radeon(TM) Graphics".
+pub(crate) fn radeon_card(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("radeon") && (n.contains(" rx ") || n.contains("radeon pro") || n.contains("radeon ai pro"))
+}
+
 /// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
 /// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
 /// a repository's `amd-sdk`, or the files themselves).
 fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
+    fidelityfx_dir_with(here, has_fsr)
+}
+
+/// The same, holding AMD FSR 4.1.1's upscaler as well.
+fn fidelityfx4_dir(here: &Path) -> Option<PathBuf> {
+    fidelityfx_dir_with(here, has_fsr4)
+}
+
+fn fidelityfx_dir_with(here: &Path, has: fn(&Path) -> bool) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = amd_home().ok();
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
+    named.into_iter().chain(ours).chain(beside).find(|d| has(d))
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -436,7 +472,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
-    let pc_fsr = fg_type == "fsr4";
+    let upscaler = saved("VICTORY_MENU_UPSCALER").filter(|u| UPSCALERS.contains(u)).unwrap_or(&o.upscaler);
+    // AMD FSR 4.1.1 upscales: chosen, with FSR 4 frame generation, or on a Radeon by default
+    // (DLSS never runs there). DLSS chosen keeps DLSS, even on a Radeon.
+    let pc_fsr = upscaler == "fsr4" || fg_type == "fsr4" && upscaler != "dlss" || upscaler == "auto" && o.radeon;
+    // The FSR 4 mode is the DLSS line's (the same ratios); off or DLAA where it has no room: quality.
+    let fsr_mode = if dlss == "off" { "quality" } else { dlss };
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -454,7 +495,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let (mut dlss_on, mut framegen_x) = (false, None);
     if pc_fsr {
         set("VICTORY_PC_FSR", "1");
-        set("VICTORY_DLSS_MODE", "quality");
+        set("VICTORY_DLSS_MODE", fsr_mode);
     }
     if !pc_fsr && dlss != "off"
         && let Some(dir) = streamline
@@ -486,6 +527,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
     let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
+    // (With AMD FSR 4.1.1 upscaling the frame generation is AMD's: FSR 4 where the card has its
+    // ML providers, else FSR 3.1 of the same SDK, `streamline::fsr::swap_chain`.)
     if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
         set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
@@ -521,14 +564,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
-    set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
+    set("VICTORY_MENU_S_RES", if dlss_on || pc_fsr { s_res } else { "720" });
     // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
     let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
+    set("VICTORY_MENU_UPSCALER", upscaler);
+    if pc_fsr {
+        set("VICTORY_MENU_DLSS", fsr_mode);
+    }
     set("VICTORY_MENU_FPS", &fps.to_string());
-    if !dlss_on {
+    if !dlss_on && !pc_fsr {
         let mut off = Vec::new();
         if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
@@ -664,14 +711,48 @@ fn fetch_fsr(to: &Path) -> Result<()> {
         status.success() && has_fsr(to),
         "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
     );
+    if !to.join(FSR4_UPSCALER).is_file() {
+        println!("AMD FSR 4.1.1's upscaler did not arrive (see above): the game keeps its own upscaling on AMD cards.");
+    }
     Ok(())
 }
 
-/// `victory get-fsr`.
+/// `victory get-fsr`: frame generation and AMD FSR 4.1.1 upscaling.
 pub(crate) fn get_fsr() -> Result<()> {
     let to = amd_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
+    let _ = std::fs::remove_file(to.join("declined-fsr4"));
     fetch_fsr(&to)
+}
+
+/// Asks once, at a start that would upscale with AMD FSR 4.1.1 without its files, whether to
+/// fetch them (the upscaler and the frame generation files, from AMD's GitHub).
+fn offer_fsr4(card: &str) {
+    let Ok(to) = amd_home() else { return };
+    let declined = to.join("declined-fsr4");
+    if declined.exists() || !std::io::stdin().is_terminal() {
+        println!("No AMD FSR 4.1.1 files: the game keeps its own upscaling (`victory get-fsr` fetches them).");
+        return;
+    }
+    if card.is_empty() {
+        println!("AMD FSR 4.1.1 upscaling is chosen, and AMD's files for it are not on this PC yet.");
+    } else {
+        println!("This card ({card}) runs AMD FSR 4.1.1 upscaling (and AMD's frame generation),");
+        println!("and AMD's files for it are not on this PC yet.");
+    }
+    println!("They are AMD's own, under AMD's licence, and come from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK");
+    println!("(FSR 4.1.1 from SDK v2.3.0, frame generation from SDK v2.4.0: about 60 MB, once).");
+    print!("Download them now? [Y/n] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if answer.trim().to_ascii_lowercase().starts_with('n') {
+        let _ = std::fs::create_dir_all(&to);
+        let _ = std::fs::write(&declined, "asked once; `victory get-fsr` fetches them\r\n");
+        println!("Not downloaded. `victory get-fsr` does it later; the game keeps its own upscaling.");
+    } else if let Err(e) = fetch_fsr(&to) {
+        println!("{e:#}");
+    }
 }
 
 /// Asks once, at a start that would use FSR 3 without AMD's files, whether to fetch them.
@@ -1205,6 +1286,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+    // An AMD Radeon card: AMD FSR 4.1.1 upscales by default (`--upscaler auto`).
+    let card = victory_hle::streamline::adapter_name().unwrap_or_default();
+    let o = &Play { radeon: radeon_card(&card), ..o.clone() };
+    if o.radeon {
+        println!("AMD card       {card}: AMD FSR 4.1.1 upscaling is the default (F1, UPSCALER, or `--upscaler dlss` to change)");
+    }
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
@@ -1229,14 +1316,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
-        if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
+        if uses_pc_fsr && fidelityfx4_dir(&here).is_none() {
+            // AMD FSR 4.1.1 chosen (or a Radeon): its upscaler with the frame generation files.
+            offer_fsr4(&card);
+        } else if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
-            let card = victory_hle::streamline::adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
                 offer_fsr(if chosen { "" } else { &card });
             }
         }
-        if let Some(dir) = fidelityfx_dir(&here) {
+        let dir = if uses_pc_fsr { fidelityfx4_dir(&here) } else { None }.or_else(|| fidelityfx_dir(&here));
+        if let Some(dir) = dir {
             s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
@@ -1389,6 +1479,9 @@ fn restart_args(o: &Play) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if o.upscaler != "auto" {
+        args.extend(["--upscaler".to_owned(), quoted(&o.upscaler)]);
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -1445,6 +1538,8 @@ mod tests {
             framegen_ready: false,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
+            upscaler: "auto".to_owned(),
+            radeon: false,
             fps: 1000,
             more: Vec::new(),
             preload: false,
@@ -1627,6 +1722,41 @@ mod tests {
         let (installed, _) = settings(&o, &menu, Some(Path::new("sdk")));
         assert_eq!(installed["VICTORY_DLSS_MODE"], "balanced");
         assert_eq!(installed["VICTORY_DLSS"], "1");
+    }
+
+    #[test]
+    fn a_radeon_upscales_with_amd_fsr_4_1_1_by_default() {
+        assert!(radeon_card("AMD Radeon RX 7900 XT"));
+        assert!(radeon_card("AMD Radeon RX 7900 XTX"));
+        assert!(radeon_card("AMD Radeon RX 9070 XT"));
+        assert!(!radeon_card("AMD Radeon(TM) Graphics"));
+        assert!(!radeon_card("NVIDIA GeForce RTX 4070"));
+        // A Radeon RX 7900 XT, no NVIDIA files: FSR 4.1.1 at the DLSS line's mode.
+        let o = Play { radeon: true, dlss: "balanced".to_owned(), ..options() };
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s["VICTORY_PC_FSR"], "1");
+        assert_eq!(s["VICTORY_DLSS_MODE"], "balanced");
+        assert_eq!((s["VICTORY_MENU_UPSCALER"].as_str(), s["VICTORY_MENU_DLSS"].as_str()), ("auto", "balanced"));
+        assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key(NO_DLSS_NOTE));
+        // With frame generation: AMD's (FSR 4, else FSR 3.1), without DLSS.
+        let o = Play { framegen: Some(2), ..o };
+        let (s, _) = settings(&o, &[], None);
+        assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "4");
+        assert!(!s.contains_key("VICTORY_FRAMEGEN"));
+        // DLSS off on the line: FSR 4.1.1 still upscales, at quality.
+        let o = Play { dlss: "off".to_owned(), ..o };
+        assert_eq!(settings(&o, &[], None).0["VICTORY_DLSS_MODE"], "quality");
+        // The F1 menu's UPSCALER: DLSS keeps DLSS on any card; FSR 4 on any card.
+        let (s, _) = settings(&Play { radeon: true, ..options() }, &parse_menu("VICTORY_MENU_UPSCALER=dlss\r\n"), Some(Path::new("x")));
+        assert!(!s.contains_key("VICTORY_PC_FSR") && s["VICTORY_DLSS"] == "1");
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_UPSCALER=fsr4\r\n"), Some(Path::new("x")));
+        assert!(s["VICTORY_PC_FSR"] == "1" && !s.contains_key("VICTORY_DLSS"));
+        // Not a Radeon, auto: as before.
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert!(!s.contains_key("VICTORY_PC_FSR") && s["VICTORY_DLSS"] == "1");
+        // The restart keeps an upscaler chosen on the command line.
+        assert!(restart_args(&Play { upscaler: "fsr4".to_owned(), ..options() }).contains("--upscaler fsr4"));
+        assert!(!restart_args(&options()).contains("--upscaler"));
     }
 
     #[test]

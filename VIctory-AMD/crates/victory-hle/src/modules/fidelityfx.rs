@@ -54,6 +54,14 @@ pub fn init_pc(dir: &std::path::Path) -> bool {
     }
 }
 
+/// The AMD FSR upscaler version this fork pins (`VICTORY_FSR_UPSCALER_VERSION` overrides it).
+pub const PC_FSR_VERSION: &str = pc::WANTED_VERSION;
+
+/// The AMD FSR upscaler version the title's upscaler runs on, once it made one.
+pub fn pc_version() -> Option<String> {
+    pc::active_version()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Header {
