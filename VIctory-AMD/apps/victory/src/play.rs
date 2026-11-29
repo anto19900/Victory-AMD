@@ -1769,7 +1769,7 @@ mod tests {
         let (s, _) = settings(&o, &parse_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n"), None);
         assert_eq!((s["VICTORY_DLSS_MODE"].as_str(), s["VICTORY_MENU_S_RES"].as_str()), ("performance", "540"));
         // The restart keeps an upscaler chosen on the command line.
-        assert!(restart_args(&Play { upscaler: "fsr4".to_owned(), ..options() }).contains("--upscaler fsr4"));
+        assert!(restart_args(&Play { upscaler: "fsr4".to_owned(), ..options() }).contains("--upscaler 'fsr4'"));
         assert!(!restart_args(&options()).contains("--upscaler"));
     }
 

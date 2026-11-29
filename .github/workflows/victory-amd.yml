@@ -45,7 +45,7 @@ jobs:
           Copy-Item ..\avvia.bat $out
           New-Item -ItemType Directory -Force (Join-Path $out scripts) | Out-Null
           Copy-Item scripts\get-amd-fsr.ps1 (Join-Path $out scripts)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: victory-amd-windows
           path: release

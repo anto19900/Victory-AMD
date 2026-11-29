@@ -154,7 +154,7 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHERS NEED DLSS OR FSR 4.1.1: 720 QUALITY, 626 BALANCED, 540",
+    "OTHERS NEED DLSS OR FSR 4: 720 QUALITY, 626 BALANCED, 540",
     "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
 ];
 /// The note after the first Enter on it: the second one does it.
@@ -231,8 +231,6 @@ const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
-    // AMD fork: who upscales. AUTO is AMD FSR 4.1.1 on a Radeon, DLSS elsewhere (play.rs).
-    Item { var: "VICTORY_MENU_UPSCALER", label: "UPSCALER", values: &[("auto", "AUTO"), ("fsr4", "AMD FSR 4.1.1"), ("dlss", "NVIDIA DLSS")], live: false },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
@@ -264,6 +262,8 @@ const ITEMS: &[Item] = &[
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
+    // AMD fork: who upscales (below the picture rows, so that they stay in the menu's first screen). AUTO is AMD FSR 4.1.1 on a Radeon, DLSS elsewhere (play.rs).
+    Item { var: "VICTORY_MENU_UPSCALER", label: "UPSCALER", values: &[("auto", "AUTO"), ("fsr4", "AMD FSR 4.1.1"), ("dlss", "NVIDIA DLSS")], live: false },
     // AMD FSR 4.1.1's RCAS sharpening (`fidelityfx::pc`): unset, what the game asks.
     Item { var: "VICTORY_FSR_SHARPNESS", label: "FSR 4 SHARPNESS", values: &[("", "AS THE GAME"), ("0", "OFF"), ("0.25", "LOW"), ("0.5", "MEDIUM"), ("0.8", "HIGH")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
