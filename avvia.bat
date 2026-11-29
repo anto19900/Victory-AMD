@@ -51,10 +51,7 @@ if not defined VICTORY (
 
 rem --- 2. il gioco --------------------------------------------------------------
 set "GAME="
-if /i "%~1"=="/gioco" (
-  del "%SAVED%" >nul 2>nul
-  shift
-)
+if /i "%~1"=="/gioco" del "%SAVED%" >nul 2>nul
 if exist "%SAVED%" set /p GAME=<"%SAVED%"
 if defined GAME if not exist "%GAME%" set "GAME="
 if not defined GAME if exist "%HERE%game_scarlett_master.exe" set "GAME=%HERE%game_scarlett_master.exe"
@@ -71,14 +68,11 @@ if not exist "%LOCALAPPDATA%\victory" mkdir "%LOCALAPPDATA%\victory"
 > "%SAVED%" echo %GAME%
 
 rem --- 3. avvio -----------------------------------------------------------------
-rem Il resto degli argomenti (dopo un eventuale /gioco) va a victory.exe.
-set "ARGS="
-:args
-if "%~1"=="" goto run
-set ARGS=%ARGS% %1
-shift
-goto args
-:run
+rem Gli argomenti vanno a victory.exe cosi' come sono scritti (%* non spezza "NOME=valore",
+rem mentre %1 con shift divideva sul segno =), tolto un eventuale /gioco.
+set "ARGS=%*"
+if defined ARGS set "ARGS=%ARGS:/gioco=%"
+if defined ARGS set "ARGS= %ARGS%"
 echo.
 echo Gioco:   %GAME%
 echo Avvio:   "%VICTORY%" play "%GAME%"%ARGS%
