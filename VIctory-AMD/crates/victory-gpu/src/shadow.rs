@@ -5925,6 +5925,19 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        self.merge_under(address, len, runs_left, false, &mut 0)
+    }
+
+    /// [`Shadow::merge_under_writes`], adding the bytes put in to `merged`.
+    /// With `refreshing` ([`Shadow::update`] under the ranges shaders write)
+    /// there are no flights to settle instead: where the journal cannot say
+    /// what the title wrote, every page is compared; a copy with no
+    /// snapshot (nothing will compare with one) is copied whole; and the
+    /// snapshots of this copy that the submission queued ([`wide_back`])
+    /// are taken first, so the compare is with the copy's bytes and not
+    /// with whatever the pooled snapshot memory held. It is then never
+    /// `true` while `runs_left` lasts.
+    fn merge_under(&self, address: usize, len: usize, runs_left: &mut usize, refreshing: bool, merged: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5941,7 +5954,8 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        let unwatched = self.watched.load(Ordering::Relaxed) == NOT_WATCHED;
+        if unwatched && !refreshing {
             note_stale(0);
             return true;
         }
@@ -5958,13 +5972,21 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
-                note_stale(1);
-                return true;
-            };
-            let stale: Vec<usize> = {
-                let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in_atomic(base, &self.copied, a, e, &written)
+            let asked = if unwatched { None } else { crate::watch::writes(a, e, true) };
+            // (`now`: the asking the pages taken are noted with; none where
+            // every page is compared, which notes nothing.)
+            let (now, stale): (Option<u64>, Vec<usize>) = match asked {
+                Some((now, written)) => {
+                    let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    (Some(now), stale_pages_in_atomic(base, &self.copied, a, e, &written))
+                }
+                None if refreshing => {
+                    (None, (a / PAGE..e.div_ceil(PAGE)).filter(|&page| page >= base && page - base < self.copied.len()).collect())
+                }
+                None => {
+                    note_stale(1);
+                    return true;
+                }
             };
             if stale.is_empty() {
                 continue;
@@ -5985,8 +6007,19 @@ impl Shadow {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
             if held == 0 {
+                if refreshing {
+                    drop(before);
+                    drop(merging);
+                    *merged += self.copy(a, e);
+                    continue;
+                }
                 note_stale(3);
                 return true;
+            }
+            if refreshing && self.card.is_none() {
+                // (Under `before`'s lock, which `writing` holds when it
+                // queues them.)
+                self.take_queued_snapshots(held as *mut u8);
             }
             // A page's part in the range, compared and put in: the runs it
             // changed; unread if the page is not there (left as it is, and
@@ -6091,6 +6124,7 @@ impl Shadow {
                     if lo < hi
                         && (stale[i] * PAGE).max(start) >= a
                         && ((stale[i] + 1) * PAGE).min(end) <= e
+                        && let Some(now) = now
                         && let Some(at) = self.copied.get(stale[i] - base)
                     {
                         at.store(now, Ordering::Release);
@@ -6106,6 +6140,7 @@ impl Shadow {
             if total_bytes > 0 {
                 MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
             }
+            *merged += total_bytes as usize;
             drop(done);
             if over.into_inner() {
                 note_stale(2);
@@ -6180,6 +6215,40 @@ impl Shadow {
         })
     }
 
+    /// Of [`Shadow::merge_under`] while refreshing: takes now the snapshot
+    /// parts of this copy that [`Shadow::writing`] queued for
+    /// [`take_snapshots`], into the snapshot at `snapshot`. They hold the
+    /// copy's bytes as they are before the title's go in; taken afterwards,
+    /// as they would be, they would hold the same bytes, but the compare
+    /// before that would have been with older ones. The caller holds
+    /// `before`'s lock.
+    fn take_queued_snapshots(&self, snapshot: *mut u8) {
+        if !wide_back() {
+            return;
+        }
+        let (data, len) = (self.data as usize, self.len as usize);
+        let mine = |&(from, _, _): &(usize, usize, usize)| (data..data + len).contains(&from);
+        let taken: Vec<(usize, usize, usize)> = {
+            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+            if !snaps.iter().any(mine) {
+                return;
+            }
+            let (taken, rest) = std::mem::take(&mut *snaps).into_iter().partition(mine);
+            *snaps = rest;
+            taken
+        };
+        for (from, to, n) in taken {
+            // `writing` queued it for this copy's snapshot, which is still
+            // the one at `snapshot` (it is let go only under `before`'s
+            // lock, which the caller holds).
+            debug_assert!(to >= snapshot as usize && to + n <= snapshot as usize + len);
+            // SAFETY: `from` and `to` are the copy's mapping and its
+            // snapshot at the same offset, `n` bytes inside both
+            // (`writing`), and the snapshot is ours under the lock.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
+        }
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
@@ -6223,6 +6292,25 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
+            // Under them: what the title wrote there since the copy took
+            // it. (From DexNom/VIctory ed0dbfd, "GPU: copy title writes
+            // under ranges a submission's shaders write".) The ranges were
+            // declared by an earlier list of this submission
+            // (`Step::GpuWrite`), or by a flight whose ranges the title has
+            // not written since (`crate::host::stale_under_flights` settled
+            // or merged the others before this): no shader has written the
+            // bytes the title wrote. Left alone, as they were, the title's
+            // constants under such a range stayed stale for the whole
+            // submission: on an RTX 4050 Laptop a dispatch read its sizes
+            // as zeros and looped until the device was removed. Only the
+            // bytes that differ from the copy's reference go in, into the
+            // copy and the reference both (`merge_under_writes`): the
+            // copy-back then neither takes them for what shaders wrote nor
+            // puts the copy's over a later title write, and what a relayed
+            // copy-back lands beside them stays.
+            let mut runs_left = i64::MAX as usize;
+            let left = self.merge_under(from, to - from, &mut runs_left, true, &mut bytes);
+            debug_assert!(!left, "a refresh leaves no title bytes under shader writes");
             return bytes;
         }
         self.update_free(from, to)
