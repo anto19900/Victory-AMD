@@ -1109,10 +1109,10 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         ran.push((label, out[0][..out_dwords as usize].to_vec()));
     }
-    // A machine with no GPU (GitHub's Windows runner): WARP alone, which refuses the
-    // console's wave of 32, so nothing may run; with a GPU, something must.
+    // A machine where no hardware SM 6.6 device opens (GitHub's Windows runner): WARP alone,
+    // which refuses the console's wave of 32, so nothing may run; with one, something must.
     assert!(
-        !ran.is_empty() || super::host::hardware_adapter().is_none(),
+        !ran.is_empty() || Host::new(false).is_err(),
         "neither hardware nor WARP SM 6.6 device available"
     );
     if ran.is_empty() {
@@ -2676,7 +2676,7 @@ fn nv05d1_native_readlane_gpu_reference() {
             threads,
         ) else {
             // Needs a GPU's readback: on a machine with none (CI) it is not run.
-            assert!(super::host::hardware_adapter().is_none(), "NV05D1 requires hardware GPU readback");
+            assert!(Host::new(false).is_err(), "NV05D1 requires hardware GPU readback");
             eprintln!("NV05D1: no hardware GPU; not run");
             return;
         };
