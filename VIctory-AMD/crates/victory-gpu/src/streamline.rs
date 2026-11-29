@@ -581,7 +581,7 @@ pub fn notice() -> Vec<String> {
     let lines = notice_of(f, FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire), fsr::live_swap_chain());
     let mut lines = with_amd_upscaler(lines, &f.adapter, pc_upscaler(), fsr::live_swap_chain().then(fsr::ml_active));
     if crate::antilag::on() && !lines.is_empty() {
-        lines.push("LATENCY: AMD ANTI-LAG 2 ON (VICTORY_ANTILAG=0: OFF)".into());
+        lines.push("LATENCY: AMD ANTI-LAG 2 ON (VICTORY_ANTILAG=1)".into());
     }
     lines
 }

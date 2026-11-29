@@ -1449,7 +1449,7 @@ fn create() -> anyhow::Result<Host> {
         // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
         // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
         // its device proxy.
-        // AMD fork: AMD Anti-Lag 2 from the driver, on an AMD card (`VICTORY_ANTILAG`).
+        // AMD fork: AMD Anti-Lag 2 from the driver, when asked (`VICTORY_ANTILAG=1`).
         crate::antilag::init(&device, crate::indirect::amd(&device));
         let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
             Some(queue) => queue,

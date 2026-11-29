@@ -6,10 +6,11 @@
 //! device) hands out `IAmdExtAntiLagApi`, whose one method sets the state and,
 //! called with null, waits the latency-reducing delay.
 //!
-//! - On by default on an AMD card (Radeon RX 6000 and later with a driver that
-//!   has Anti-Lag 2; older ones answer no and nothing changes), off elsewhere.
-//!   `VICTORY_ANTILAG=0` turns it off, `1` asks for it on any card (it is
-//!   still only there on AMD's driver).
+//! - Off unless asked: `VICTORY_ANTILAG=1` (an AMD card, Radeon RX 6000 and
+//!   later with a driver that has Anti-Lag 2; elsewhere the driver answers no
+//!   and nothing changes). Its delay is waited on our present thread, where
+//!   the title's frame starts; the upstream build never waits Reflex's sleep,
+//!   so it stays opt-in until measured on Radeon cards.
 //! - [`frame_starts`] after each Present returns (where Reflex marks the next
 //!   frame's simulation start: the title then polls its input for that frame),
 //!   [`rendering_ends`] before a Present through FidelityFX's frame generation
@@ -117,9 +118,10 @@ fn asked() -> Option<bool> {
     }
 }
 
-/// Whether Anti-Lag 2 is to be tried on a card of `amd`.
-pub(crate) fn wanted(amd: bool) -> bool {
-    asked().unwrap_or(amd)
+/// Whether Anti-Lag 2 is to be tried: only when asked (on another vendor's card the driver
+/// has no Anti-Lag 2 and [`init`] says so).
+pub(crate) fn wanted(_amd: bool) -> bool {
+    asked() == Some(true)
 }
 
 /// The device is made: Anti-Lag 2 from AMD's driver, if it has it. Whether it runs.
@@ -157,7 +159,7 @@ pub(crate) fn init(device: &ID3D12Device, amd: bool) -> bool {
         tracing::warn!(hr = format_args!("{:#010x}", hr.0), "AMD Anti-Lag 2: the driver refused to turn it on");
         return false;
     }
-    tracing::info!("AMD Anti-Lag 2: on (VICTORY_ANTILAG=0 turns it off)");
+    tracing::info!("AMD Anti-Lag 2: on (VICTORY_ANTILAG=1)");
     *lock() = Some(antilag);
     true
 }

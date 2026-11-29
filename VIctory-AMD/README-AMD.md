@@ -96,6 +96,17 @@ log (`%LOCALAPPDATA%\victory\logs\`) contiene
 `the title's upscaler runs on FSR 4.1.1`. Se la scheda non offre la 4.1.1 il
 log lo dice ed elenca i provider disponibili.
 
+## Crash all'avvio su monitor ultrawide 2560x1080 (risolto)
+
+Su un monitor alto meno di 1440 pixel (per esempio 2560x1080) l'uscita
+seguiva la forma del monitor (2560x1080) e il pool di memoria dell'interfaccia
+veniva calcolato per quella misura (88 MiB), ma il gioco crea comunque le sue
+superfici dell'interfaccia a 2560x1440 (15 MiB l'una): il pool non bastava e il
+gioco si fermava al suo `int3` all'indirizzo `0x56A2AFD` un secondo dopo
+l'avvio (succedeva anche con la build NVIDIA originale). Ora questi monitor
+ricevono l'uscita 16:9 2560x1440, che il gioco gestisce. `VICTORY_NATIVE_SIZE`
+permette ancora di chiedere un'altra misura.
+
 ## Seconda tornata di migliorie
 
 | Punto | Cosa è stato fatto |
@@ -105,7 +116,7 @@ log lo dice ed elenca i provider disponibili.
 | Series S | con FSR 4.1.1 le risoluzioni 626, 540 e 360 funzionano (prima solo con DLSS) |
 | Riconoscimento Radeon | tramite vendor ID PCI 0x1002 e memoria dedicata (esclude la grafica integrata dei Ryzen) |
 | Launcher a script | `scripts\play-foxhound.ps1 -Upscaler auto\|fsr4\|dlss`, scarica da solo le DLL AMD |
-| **AMD Anti-Lag 2** | nuovo modulo `antilag.rs`: attivo di default su AMD (`VICTORY_ANTILAG=0` per spegnerlo), segnala la fine del rendering alla frame generation FSR |
+| **AMD Anti-Lag 2** | nuovo modulo `antilag.rs`, **opzionale**: `--set VICTORY_ANTILAG=1` per attivarlo (l'attesa che inserisce non è ancora misurata sulle Radeon, quindi di default resta spento) |
 | Memoria / risorse | all'avvio il log riporta la memoria GPU di FSR e quali input richiede; `VICTORY_FSR_SKIP_MASKS=1` non passa le maschere opzionali |
 | Colori | i flag del gioco vengono registrati nel log; `VICTORY_FSR_COLOR=linear\|nonlinear\|hdr\|sdr` li corregge |
 | Diagnostica | `VICTORY_FSR_DEBUG=1` attiva i controlli dell'SDK AMD e ne scrive i messaggi nel log |
