@@ -1181,6 +1181,17 @@ mod late {
         *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LEARN").is_some_and(|v| v == "1"))
     }
 
+    /// For the tests that learn pages: one at a time, from none learned. The pages are a
+    /// process-wide set, and a test's heap memory can be on a page another test learned
+    /// (`places_written_after_sending_are_learned` failed so on a CI runner).
+    #[cfg(test)]
+    pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        guard
+    }
+
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2105,6 +2116,7 @@ mod tests {
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
+        let _alone = late::alone();
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
@@ -2128,6 +2140,7 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
+        let _alone = late::alone();
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);

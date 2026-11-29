@@ -200,7 +200,14 @@ mod tests {
                 done.store(true, Ordering::SeqCst);
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        // Until the writer has asked for its ranges (a fixed 50 ms sleep was not always enough
+        // on a loaded CI runner running the tests in parallel: the thread had not started yet).
+        let asked = Instant::now();
+        while lock.state().writing.is_empty() {
+            assert!(asked.elapsed() < Duration::from_secs(10), "the writer never asked for its ranges");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
         assert!(!done.load(Ordering::SeqCst), "the writer went on past a reader of its range");
         // While it waits, new readers of its range wait too; others do not.
         assert!(lock.try_read((150, 160)).is_none());

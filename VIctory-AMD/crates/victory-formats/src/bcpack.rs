@@ -1940,8 +1940,12 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // As the decoder (and Microsoft's): the word after the widths is
+                        // pixel 0's index, the stored indices land one pixel late and the
+                        // last spills into set 1 (`Tables::parse`). The oracle skipped that
+                        // word, so after the decoder was matched to Microsoft's every BC7
+                        // parity test against it failed on the dictionary's entries.
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)

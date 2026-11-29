@@ -477,7 +477,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // (DLSS never runs there). DLSS chosen keeps DLSS, even on a Radeon.
     let pc_fsr = upscaler == "fsr4" || fg_type == "fsr4" && upscaler != "dlss" || upscaler == "auto" && o.radeon;
     // The FSR 4 mode is the DLSS line's (the same ratios); off or DLAA where it has no room: quality.
-    let fsr_mode = if dlss == "off" { "quality" } else { dlss };
+    // On Series S it is the picture row's scene size (720 quality ... 360 ultra performance).
+    let fsr_mode = if series_s {
+        S_SIZES.iter().find(|(h, _)| *h == s_res).map_or("quality", |(_, m)| *m)
+    } else if dlss == "off" {
+        "quality"
+    } else {
+        dlss
+    };
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -1288,7 +1295,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     // An AMD Radeon card: AMD FSR 4.1.1 upscales by default (`--upscaler auto`).
     let card = victory_hle::streamline::adapter_name().unwrap_or_default();
-    let o = &Play { radeon: radeon_card(&card), ..o.clone() };
+    // By the vendor id (0x1002) where DXGI gives it, else by the name.
+    let radeon = victory_hle::streamline::adapter_vendor()
+        .map_or_else(|| radeon_card(&card), |(vendor, memory)| victory_hle::streamline::radeon_discrete(vendor, memory));
+    let o = &Play { radeon, ..o.clone() };
     if o.radeon {
         println!("AMD card       {card}: AMD FSR 4.1.1 upscaling is the default (F1, UPSCALER, or `--upscaler dlss` to change)");
     }
@@ -1754,8 +1764,12 @@ mod tests {
         // Not a Radeon, auto: as before.
         let (s, _) = settings(&options(), &[], Some(Path::new("x")));
         assert!(!s.contains_key("VICTORY_PC_FSR") && s["VICTORY_DLSS"] == "1");
+        // Series S with FSR 4.1.1: the picture row's scene size, also with DLSS off saved.
+        let o = Play { radeon: true, series_s: true, ..options() };
+        let (s, _) = settings(&o, &parse_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n"), None);
+        assert_eq!((s["VICTORY_DLSS_MODE"].as_str(), s["VICTORY_MENU_S_RES"].as_str()), ("performance", "540"));
         // The restart keeps an upscaler chosen on the command line.
-        assert!(restart_args(&Play { upscaler: "fsr4".to_owned(), ..options() }).contains("--upscaler fsr4"));
+        assert!(restart_args(&Play { upscaler: "fsr4".to_owned(), ..options() }).contains("--upscaler 'fsr4'"));
         assert!(!restart_args(&options()).contains("--upscaler"));
     }
 

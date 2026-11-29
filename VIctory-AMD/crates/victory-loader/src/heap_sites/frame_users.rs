@@ -856,6 +856,7 @@ pub(super) const TESTED: &[usize] = &[
     0x1354276,
     0x13a12ee,
     0x13a1345,
+    // (rows 64 on: image offsets of the windows, as in `ROWS`, not the title's bytes)
     0x13a139c,
     0x13a13f3,
     0x13a144a,
@@ -920,6 +921,7 @@ pub(super) const TESTED: &[usize] = &[
     0x248c627,
     0x248c66a,
     0x248c680,
+    // (rows 128 on: image offsets of the windows, as in `ROWS`, not the title's bytes)
     0x248c68f,
     0x248c705,
     0x248c805,
@@ -984,6 +986,7 @@ pub(super) const TESTED: &[usize] = &[
     0x2a68e1f,
     0x2a68e7a,
     0x2a68ecd,
+    // (rows 192 on: image offsets of the windows, as in `ROWS`, not the title's bytes)
     0x2a68f22,
     0x2a68f78,
     0x2a68fc5,
@@ -1048,6 +1051,7 @@ pub(super) const TESTED: &[usize] = &[
     0x35beeee,
     0x35bf14f,
     0x35bf1f2,
+    // (rows 256 on: image offsets of the windows, as in `ROWS`, not the title's bytes)
     0x35bf289,
     0x35bf301,
     0x3752c99,

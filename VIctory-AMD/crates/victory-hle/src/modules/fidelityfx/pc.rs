@@ -14,6 +14,18 @@
 //!   with a warning. `default` (or `auto`) leaves the choice to the SDK.
 //! - `VICTORY_FSR_SHARPNESS`: `0` turns AMD's RCAS sharpening off, a value in
 //!   (0, 1] turns it on at that strength; unset keeps what the title asks.
+//! - `VICTORY_FSR_COLOR`: `linear`, `nonlinear` (gamma-encoded colour,
+//!   `FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE`), `hdr` or `sdr` over the
+//!   title's own creation flags, which are kept by default and logged. FSR 4
+//!   wants linear colour; a mismatch costs quality.
+//! - `VICTORY_FSR_DEBUG=1`: the SDK's own checks (`FFX_UPSCALE_ENABLE_DEBUG_
+//!   CHECKING`), their messages in our log.
+//! - `VICTORY_FSR_SKIP_MASKS=1`: the reactive and transparency masks are not
+//!   handed over where the provider says they are optional (FSR 4 does not
+//!   need them): two fewer textures to prepare on the host per upscaling.
+//!
+//! At creation the context's GPU memory and the resources it needs and takes
+//! are asked of the SDK and logged.
 
 use super::*;
 use std::ffi::CStr;
@@ -33,6 +45,89 @@ const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const QUERY_MEMORY_USAGE: u64 = 0x1_0009;
 const NO_PROVIDER: u32 = 4;
+
+/// `FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE` and `..._GET_RESOURCE_REQUIREMENTS`.
+const QUERY_GPU_MEMORY: u64 = 0x1_0008;
+const QUERY_RESOURCES: u64 = 0x1_000a;
+
+// `FfxApiCreateContextUpscaleFlags` (ffx_upscale.h).
+const FLAG_HDR: u32 = 1 << 0;
+const FLAG_AUTO_EXPOSURE: u32 = 1 << 5;
+const FLAG_DEBUG_CHECKING: u32 = 1 << 7;
+const FLAG_NON_LINEAR: u32 = 1 << 8;
+
+#[repr(C)]
+struct MemoryUsage {
+    total: u64,
+    aliasable: u64,
+}
+
+#[repr(C)]
+struct QueryMemory {
+    header: Header,
+    usage: *mut MemoryUsage,
+}
+
+#[repr(C)]
+struct QueryResources {
+    header: Header,
+    required: u64,
+    optional: u64,
+}
+
+const _: () = assert!(size_of::<QueryMemory>() == 24);
+const _: () = assert!(size_of::<QueryResources>() == 32);
+
+/// The title's creation flags with `VICTORY_FSR_COLOR` and `VICTORY_FSR_DEBUG` applied.
+pub(super) fn creation_flags(title: u32, color: Option<&str>, debug: bool) -> u32 {
+    let mut flags = title;
+    match color.map(|c| c.trim().to_ascii_lowercase()) {
+        Some(c) if c == "linear" => flags &= !FLAG_NON_LINEAR,
+        Some(c) if c == "nonlinear" || c == "non-linear" || c == "gamma" => flags |= FLAG_NON_LINEAR,
+        Some(c) if c == "hdr" => flags |= FLAG_HDR,
+        Some(c) if c == "sdr" => flags &= !FLAG_HDR,
+        _ => {}
+    }
+    if debug {
+        flags |= FLAG_DEBUG_CHECKING;
+    }
+    flags
+}
+
+/// The flags' meanings, for the log.
+fn describe_flags(flags: u32) -> String {
+    const NAMES: [&str; 10] = ["hdr", "display-res-mv", "mv-jitter-cancelled", "depth-inverted", "depth-infinite", "auto-exposure", "dynamic-resolution", "debug-checking", "non-linear-colour", "debug-view"];
+    let named: Vec<&str> = NAMES.iter().enumerate().filter(|(i, _)| flags & (1 << i) != 0).map(|(_, n)| *n).collect();
+    if named.is_empty() { "none (linear SDR colour)".to_owned() } else { named.join(", ") }
+}
+
+/// The resources (by the dispatch's order: colour, depth, motion, exposure, reactive,
+/// transparency) not to hand over: optional masks the provider does not require.
+pub(super) fn skipped_inputs(required: u64, skip_masks: bool) -> [bool; 7] {
+    let mut skip = [false; 7];
+    if skip_masks {
+        for i in [4, 5] {
+            skip[i] = required & (1 << i) == 0;
+        }
+    }
+    skip
+}
+
+/// `VICTORY_FSR_DEBUG=1`'s message callback: the SDK's warnings and errors in our log.
+extern "C" fn message(kind: u32, text: *const u16) {
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: the SDK passes a NUL-terminated wide string.
+    let len = (0..4096).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+    // SAFETY: `len` characters were just read.
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    if kind == 0 {
+        tracing::error!(%text, "AMD FSR (SDK check)");
+    } else {
+        tracing::warn!(%text, "AMD FSR (SDK check)");
+    }
+}
 
 /// The FSR upscaler this fork asks for unless `VICTORY_FSR_UPSCALER_VERSION` says otherwise.
 pub(super) const WANTED_VERSION: &str = "4.1.1";
@@ -144,6 +239,8 @@ static API: OnceLock<Api> = OnceLock::new();
 struct Context {
     handle: Mutex<usize>,
     created: Created,
+    /// Inputs not handed over (`VICTORY_FSR_SKIP_MASKS`).
+    skip: [bool; 7],
 }
 
 impl Drop for Context {
@@ -291,6 +388,18 @@ pub(super) fn create(
     {
         backend.header.next = extension.next;
     }
+    let title_flags = asked.flags;
+    let debug = std::env::var("VICTORY_FSR_DEBUG").is_ok_and(|v| v.trim() == "1");
+    asked.flags = creation_flags(title_flags, std::env::var("VICTORY_FSR_COLOR").ok().as_deref(), debug);
+    if debug {
+        asked.message = message as *const () as usize;
+    }
+    tracing::info!(
+        title = %describe_flags(title_flags),
+        used = %describe_flags(asked.flags),
+        auto_exposure = asked.flags & FLAG_AUTO_EXPOSURE != 0,
+        "AMD FSR upscaling: context flags (VICTORY_FSR_COLOR overrides the colour space)"
+    );
     // FSR 4.1.1 (or the provider `init` picked) in front of the backend.
     let mut pinned = ProviderOverride {
         header: Header { kind: OVERRIDE_VERSION, next: &raw mut backend.header },
@@ -314,6 +423,7 @@ pub(super) fn create(
         let mut active = ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_deref() != Some(version.as_str()) {
             tracing::info!(version = %version, "AMD FSR upscaling: the title's upscaler runs on FSR {version}");
+            streamline::note_pc_upscaler(&version);
             *active = Some(version);
         }
     }
@@ -322,6 +432,29 @@ pub(super) fn create(
     if handle == 0 {
         return NO_PROVIDER;
     }
+    // What it takes of the card and which inputs it needs.
+    let mut usage = MemoryUsage { total: 0, aliasable: 0 };
+    let mut memory_query = QueryMemory { header: Header { kind: QUERY_GPU_MEMORY, next: null_mut() }, usage: &mut usage };
+    // SAFETY: a live context and a description with an output of ours.
+    if unsafe { (api.query)(context, &mut memory_query.header) } == OK {
+        tracing::info!(
+            total_mb = usage.total >> 20,
+            aliasable_mb = usage.aliasable >> 20,
+            "AMD FSR upscaling: the context's GPU memory (already in the card's use, so in the texture budget's count)"
+        );
+    }
+    let mut resources = QueryResources { header: Header { kind: QUERY_RESOURCES, next: null_mut() }, required: u64::MAX, optional: 0 };
+    // SAFETY: as above.
+    let known = unsafe { (api.query)(context, &mut resources.header) } == OK;
+    if known {
+        tracing::info!(
+            required = format_args!("{:#x}", resources.required),
+            optional = format_args!("{:#x}", resources.optional),
+            "AMD FSR upscaling: inputs (1 colour, 2 depth, 4 motion, 8 exposure, 0x10 reactive, 0x20 transparency)"
+        );
+    }
+    let skip_masks = std::env::var("VICTORY_FSR_SKIP_MASKS").is_ok_and(|v| v.trim() == "1");
+    let skip = skipped_inputs(if known { resources.required } else { u64::MAX }, skip_masks);
     let created = Created {
         flags: asked.flags,
         max_render: asked.max_render,
@@ -337,6 +470,7 @@ pub(super) fn create(
             Arc::new(Context {
                 handle: Mutex::new(handle),
                 created,
+                skip,
             }),
         );
     tracing::info!(render = ?asked.max_render, output = ?asked.max_output, "PC FidelityFX upscaler created");
@@ -419,6 +553,28 @@ impl Dispatch {
     }
 }
 
+/// Whether a dispatch of `render` into `output` (`[0, 0]`: the context's largest) fits the
+/// context, with its required inputs `present` (colour, depth, motion vectors, output).
+pub(super) fn dispatch_fits(render: [u32; 2], output: [u32; 2], present: [bool; 4], created: &Created) -> Result<(), &'static str> {
+    let output = if output == [0, 0] { created.max_output } else { output };
+    if present.contains(&false) {
+        return Err("a required input (colour, depth, motion vectors, output) is missing");
+    }
+    if render.contains(&0) || output.contains(&0) {
+        return Err("an empty render or output size");
+    }
+    if (0..2).any(|i| render[i] > created.max_render[i]) {
+        return Err("the render size is past the context's largest");
+    }
+    if (0..2).any(|i| output[i] > created.max_output[i]) {
+        return Err("the output size is past the context's largest");
+    }
+    if (0..2).any(|i| render[i] > output[i]) {
+        return Err("the render size is past the output size");
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32> {
     let api = API.get()?;
     let (key, context) = get(slot)?;
@@ -431,6 +587,20 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
     }
     // SAFETY: the checked descriptor type begins with DispatchUpscale.
     let mut desc = unsafe { desc.cast::<DispatchUpscale>().read() };
+    // A dispatch past the context's sizes, or without its colour, depth, motion vectors or output,
+    // is refused here rather than handed to the provider (after DexNom/VIctory's checks).
+    let present = [0, 1, 2, 6].map(|i| !desc.resources[i].resource.is_null());
+    if let Err(why) = dispatch_fits(desc.render_size, desc.upscale_size, present, &context.created) {
+        once!(warn, why, render = ?desc.render_size, output = ?desc.upscale_size, max_render = ?context.created.max_render, max_output = ?context.created.max_output,
+            "AMD FSR upscaling: a dispatch was refused (logged once)");
+        return Some(PARAMETER);
+    }
+    // Optional masks the provider does not need are not handed over (`VICTORY_FSR_SKIP_MASKS`).
+    for (resource, skip) in desc.resources.iter_mut().zip(context.skip) {
+        if skip {
+            resource.resource = null_mut();
+        }
+    }
     let up = upscale(&desc, &context.created, key);
     desc.list = null_mut();
     for resource in &mut desc.resources {
@@ -466,5 +636,40 @@ mod tests {
         // Newest of the major, by numbers not by text.
         assert_eq!(pick_provider("4.2.0", &offered(&["4.1.10", "4.1.9"])), Some((1, "4.1.10".to_owned(), false)));
         assert_eq!(pick_provider("nonsense", &sdk), None);
+    }
+
+    #[test]
+    fn colour_and_debug_flags_go_over_the_titles() {
+        let title = 1 << 3 | FLAG_NON_LINEAR;
+        assert_eq!(creation_flags(title, None, false), title);
+        assert_eq!(creation_flags(title, Some("linear"), false), 1 << 3);
+        assert_eq!(creation_flags(1 << 3, Some("nonlinear"), false), title);
+        assert_eq!(creation_flags(0, Some("HDR"), true), FLAG_HDR | FLAG_DEBUG_CHECKING);
+        assert_eq!(creation_flags(FLAG_HDR, Some("sdr"), false), 0);
+        assert_eq!(describe_flags(0), "none (linear SDR colour)");
+        assert_eq!(describe_flags(1 << 3 | FLAG_NON_LINEAR), "depth-inverted, non-linear-colour");
+    }
+
+    #[test]
+    fn dispatches_past_the_context_are_refused() {
+        let created = Created { flags: 0, max_render: [2560, 1440], max_output: [3840, 2160], clamped: false };
+        let all = [true; 4];
+        assert_eq!(dispatch_fits([2560, 1440], [3840, 2160], all, &created), Ok(()));
+        assert_eq!(dispatch_fits([1920, 1080], [0, 0], all, &created), Ok(()));
+        assert!(dispatch_fits([2561, 1440], [3840, 2160], all, &created).is_err());
+        assert!(dispatch_fits([2560, 1440], [3841, 2160], all, &created).is_err());
+        assert!(dispatch_fits([2560, 1440], [1920, 1080], all, &created).is_err());
+        assert!(dispatch_fits([0, 1440], [3840, 2160], all, &created).is_err());
+        assert!(dispatch_fits([2560, 1440], [3840, 2160], [true, true, false, true], &created).is_err());
+    }
+
+    #[test]
+    fn only_optional_masks_are_skipped_and_only_when_asked() {
+        // FSR 4: colour, depth, motion and exposure required; the masks optional.
+        let fsr4 = 0b1111;
+        assert_eq!(skipped_inputs(fsr4, false), [false; 7]);
+        assert_eq!(skipped_inputs(fsr4, true), [false, false, false, false, true, true, false]);
+        // FSR 3 needs its reactive mask: kept.
+        assert_eq!(skipped_inputs(0b1_1111, true), [false, false, false, false, false, true, false]);
     }
 }

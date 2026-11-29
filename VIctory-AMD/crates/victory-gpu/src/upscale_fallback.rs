@@ -6,8 +6,13 @@
 //! asked when DLSS takes its upscalings (its shipping FSR4 has only the
 //! Series S tables); on a dispatch DLSS then refuses, the title's own
 //! FidelityFX cannot run at the size asked, and nothing ran: the output kept
-//! its last frame. This keeps the picture moving, unsharpened and without
-//! temporal accumulation.
+//! its last frame. This keeps the picture moving, without temporal
+//! accumulation.
+//!
+//! AMD fork: the filter is a 9-tap Catmull-Rom (bicubic) by default, clamped
+//! to the four nearest texels so that it does not ring: noticeably sharper
+//! than bilinear at the same cost class (nine bilinear taps).
+//! `VICTORY_FALLBACK_FILTER=bilinear` takes the plain bilinear one again.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -22,7 +27,7 @@ use crate::host::Host;
 use crate::streamline::{COLOUR, OUTPUT, Upscale};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=11, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> output : register(u0);
 SamplerState smooth_ : register(s0);
@@ -32,13 +37,37 @@ cbuffer Sizes : register(b0) {
     // Half a texel inside the render region: nothing past it is blended in.
     float2 low;
     float2 high;
+    float2 texels; // the source texture's size
+    uint sharp;    // 1: Catmull-Rom, 0: bilinear
 };
+float4 at(float2 uv) { return source.SampleLevel(smooth_, clamp(uv, low, high), 0); }
+// Catmull-Rom from nine bilinear taps (the middle two of each axis merged into one),
+// clamped to the four nearest texels against ringing.
+float4 catmull_rom(float2 uv) {
+    float2 p = uv * texels;
+    float2 t1 = floor(p - 0.5) + 0.5;
+    float2 f = p - t1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (t1 - 1.0) / texels;
+    float2 t3 = (t1 + 2.0) / texels;
+    float2 t12 = (t1 + w2 / w12) / texels;
+    float4 c = at(float2(t0.x, t0.y)) * w0.x * w0.y + at(float2(t12.x, t0.y)) * w12.x * w0.y + at(float2(t3.x, t0.y)) * w3.x * w0.y
+             + at(float2(t0.x, t12.y)) * w0.x * w12.y + at(float2(t12.x, t12.y)) * w12.x * w12.y + at(float2(t3.x, t12.y)) * w3.x * w12.y
+             + at(float2(t0.x, t3.y)) * w0.x * w3.y + at(float2(t12.x, t3.y)) * w12.x * w3.y + at(float2(t3.x, t3.y)) * w3.x * w3.y;
+    float2 n = 1.0 / texels;
+    float4 a = at(t1 * n), b = at((t1 + float2(1, 0)) * n), d = at((t1 + float2(0, 1)) * n), e = at((t1 + 1.0) * n);
+    return clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void cs(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
     float2 uv = clamp((float2(id.xy) + 0.5) / float2(size) * scale, low, high);
-    output[id.xy] = source.SampleLevel(smooth_, uv, 0);
+    output[id.xy] = sharp != 0 ? catmull_rom(uv) : source.SampleLevel(smooth_, uv, 0);
 }
 "#;
 
@@ -116,6 +145,12 @@ fn read_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// `VICTORY_FALLBACK_FILTER`: Catmull-Rom unless `bilinear`.
+fn sharp_filter() -> bool {
+    static SHARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| std::env::var("VICTORY_FALLBACK_FILTER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("bilinear")))
+}
+
 /// Records the pass into `list`: `source` (in a shader-readable state) at
 /// `render` of its size, into all of `output` (in the unordered access
 /// state), at `size`. Whether it was recorded.
@@ -126,6 +161,19 @@ pub(crate) fn record(
     render: [u32; 2],
     output: &ID3D12Resource,
     size: [u32; 2],
+) -> bool {
+    record_with(host, list, source, render, output, size, sharp_filter())
+}
+
+/// [`record`] with the filter named: `sharp`, Catmull-Rom; else bilinear.
+pub(crate) fn record_with(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    source: &ID3D12Resource,
+    render: [u32; 2],
+    output: &ID3D12Resource,
+    size: [u32; 2],
+    sharp: bool,
 ) -> bool {
     // SAFETY: live resources.
     let (s, o) = unsafe { (source.GetDesc(), output.GetDesc()) };
@@ -162,6 +210,9 @@ pub(crate) fn record(
         low[1].to_bits(),
         high[0].to_bits(),
         high[1].to_bits(),
+        texels[0].to_bits(),
+        texels[1].to_bits(),
+        u32::from(sharp),
     ];
     // SAFETY: an open list, live resources, a slot no frame in flight reads.
     unsafe {
@@ -184,7 +235,7 @@ pub(crate) fn record(
         list.SetDescriptorHeaps(&[Some(p.views.clone())]);
         list.SetComputeRootSignature(&p.root);
         list.SetPipelineState(&p.pso);
-        list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) });
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         // What reads the output next sees all of it.
@@ -234,7 +285,7 @@ pub fn upscale(up: &Upscale) -> bool {
             crate::external::output_written(output);
             let n = RAN.fetch_add(1, Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
-                tracing::info!(n, ?render, ?size, "fallback upscaling (bilinear) where DLSS took none and the title's own cannot run");
+                tracing::info!(n, ?render, ?size, filter = if sharp_filter() { "catmull-rom" } else { "bilinear" }, "fallback upscaling where DLSS took none and the title's own cannot run");
             }
             true
         }),
@@ -298,7 +349,7 @@ mod tests {
                 crate::host::transition(&source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
-            assert!(record(host, cmds, &source, [2, 1], &output, [4, 1]));
+            assert!(record_with(host, cmds, &source, [2, 1], &output, [4, 1], false));
             cmds.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
             list.close();

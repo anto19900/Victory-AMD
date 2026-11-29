@@ -46,6 +46,9 @@ param(
     # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
     # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them) and DLSS for the upscaling, on either console.
     [ValidateSet('auto', 'dlss', 'fsr')][string]$FgType = 'auto',
+    # AMD fork: who upscales. auto: AMD FSR 4.1.1 on an AMD Radeon (PCI vendor 0x1002), else DLSS; fsr4: AMD FSR
+    # 4.1.1 (amd_fidelityfx_upscaler_dx12.dll, Get-AMD-FSR.cmd) at -Dlss's mode; dlss: NVIDIA DLSS.
+    [ValidateSet('auto', 'dlss', 'fsr4')][string]$Upscaler = 'auto',
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
@@ -104,6 +107,7 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+if ($menu['VICTORY_MENU_UPSCALER'] -in 'auto', 'dlss', 'fsr4') { $Upscaler = $menu['VICTORY_MENU_UPSCALER'] }
 # F1's FORCE 3X ON RTX 40: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod, fetched and
 # checked by scripts\get-mfg-unlocker.ps1) loaded by victory.exe, and 3x where frame generation is on at 2x. The
 # layer keeps 2x if the card still reports one generated frame at most.
@@ -182,7 +186,45 @@ if (-not $SeriesS) {
 # its own: without it, a PC set up with victory.exe ran this launcher without DLSS and said so only in this
 # window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
 $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-if ($Dlss -ne 'off') {
+# AMD fork: AMD FSR 4.1.1 upscaling (the PC FidelityFX upscaler), in place of DLSS.
+$upscalerChoice = $Upscaler
+if ($Upscaler -eq 'auto') {
+    $radeon = try {
+        @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object {
+            $_.PNPDeviceID -match 'VEN_1002' -and [uint64]$_.AdapterRAM -ge 2GB -or $_.Name -match 'Radeon.*\bRX\b'
+        }).Count -gt 0
+    } catch { $false }
+    $Upscaler = if ($radeon) { 'fsr4' } else { 'dlss' }
+}
+$pcFsr = $Upscaler -eq 'fsr4'
+if ($pcFsr) {
+    $fx4 = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
+        @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
+            Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_upscaler_dx12.dll') } | Select-Object -First 1
+    }
+    if (-not $fx4) {
+        Write-Host 'AMD FSR 4.1.1 files not found: fetching them from AMD (Get-AMD-FSR.cmd, about 60 MB, once).'
+        & (Join-Path $repo 'scripts\get-amd-fsr.ps1')
+        $fx4 = Join-Path $repo 'amd-sdk\FidelityFX\bin'
+    }
+    if (Test-Path (Join-Path $fx4 'amd_fidelityfx_upscaler_dx12.dll')) {
+        $fx4 = (Resolve-Path -LiteralPath $fx4).ProviderPath
+        $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx4
+        $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
+        Write-Host "Upscaling: AMD FSR 4.1.1 ($($settings.VICTORY_DLSS_MODE)) from $fx4"
+        if ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)) {
+            # AMD's frame generation: FSR 4 where the card has its ML providers, else FSR 3.1.
+            $settings.VICTORY_FSR_FRAMEGEN = '4'
+            $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { '2' } else { '0' }
+            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
+            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
+        }
+    } else {
+        Write-Host 'AMD FSR 4.1.1 files did not arrive: the game keeps its own upscaling.'
+        $pcFsr = $false
+    }
+}
+if ($Dlss -ne 'off' -and -not $pcFsr) {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else victory.exe's.
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
@@ -210,7 +252,7 @@ if ($Dlss -ne 'off') {
 }
 # AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
 # auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+if (-not $pcFsr -and $FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
     $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
         @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
             Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
@@ -305,6 +347,7 @@ if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
 }
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FG_TYPE = $FgType
+$settings.VICTORY_MENU_UPSCALER = $upscalerChoice
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path

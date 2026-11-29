@@ -1053,5 +1053,8 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
         eprintln!("ran flat global_store/atomic + s_barrier cross-wave test on {label}");
         ran += 1;
     }
-    assert_eq!(ran, 2, "expected both hardware and WARP SM 6.6 devices");
+    // Both where a hardware SM 6.6 device opens; WARP alone where none does (GitHub's runner
+    // lists an adapter with memory of its own, but no SM 6.6 device opens on it).
+    let expected = if Host::new(false).is_ok() { 2 } else { 1 };
+    assert_eq!(ran, expected, "expected both hardware and WARP SM 6.6 devices");
 }

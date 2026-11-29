@@ -42,11 +42,16 @@ fn allow_modded() -> bool {
 
 /// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
 /// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape the
-/// same height (the monitor's, if lower) with the width of that shape, so
-/// the title draws a picture of the monitor's shape and nothing is stretched
-/// or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a
-/// 2560x1600 one (1920x1200 on a 1920x1200 one).
+/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape at
+/// least 1440 pixels high, 1440 high with the width of that shape, so the
+/// title draws a picture of the monitor's shape and nothing is stretched or
+/// boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a 2560x1600
+/// one. A monitor lower than 1440 (2560x1080, 1920x1200) gets 2560x1440: on
+/// a 2560x1080 one the title still made its UI targets 2560x1440 (15 MiB
+/// each, `0xF00000`), the UI pool sized here for 2560x1080 (88 MiB) had no
+/// room for them, and the title stopped at its allocator's `int3` at
+/// `0x56A2AFD` a second into every start (an RX 9070 XT, 2026-11-29: the
+/// same with the NVIDIA build).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -77,7 +82,10 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     if (u64::from(w) * 9).abs_diff(u64::from(h) * 16) * 100 <= u64::from(h) * 16 {
         return DEFAULT;
     }
-    let height = h.min(DEFAULT.1) / 8 * 8;
+    if h < DEFAULT.1 {
+        return DEFAULT;
+    }
+    let height = DEFAULT.1;
     let width = (u64::from(height) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
     let size = (width.min(7680), height);
     if usable(size) { size } else { DEFAULT }
@@ -341,9 +349,10 @@ mod tests {
         assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
         assert_eq!(for_monitor((3840, 2160)), (2560, 1440));
         assert_eq!(for_monitor((3440, 1440)), (3440, 1440));
-        assert_eq!(for_monitor((2560, 1080)), (2560, 1080));
+        // Lower than 1440: the title's UI targets stay 2560x1440 (see `size`).
+        assert_eq!(for_monitor((2560, 1080)), (2560, 1440));
         assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
-        assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
+        assert_eq!(for_monitor((1920, 1200)), (2560, 1440));
         assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
         assert_eq!(for_monitor((0, 0)), (2560, 1440));
     }
