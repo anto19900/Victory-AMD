@@ -578,14 +578,41 @@ static FACTS: OnceLock<Facts> = OnceLock::new();
 /// seconds. Nothing if no frame generation was asked or made ready.
 pub fn notice() -> Vec<String> {
     let Some(f) = FACTS.get() else { return Vec::new() };
-    notice_of(f, FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire), fsr::live_swap_chain())
+    let lines = notice_of(f, FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire), fsr::live_swap_chain());
+    let mut lines = with_amd_upscaler(lines, &f.adapter, pc_upscaler(), fsr::live_swap_chain().then(fsr::ml_active));
+    if crate::antilag::on() && !lines.is_empty() {
+        lines.push("LATENCY: AMD ANTI-LAG 2 ON (VICTORY_ANTILAG=0: OFF)".into());
+    }
+    lines
+}
+
+/// AMD fork: the AMD FSR upscaler's line (and the card's, if frame generation gave none) in
+/// front of the frame generation lines; with AMD's frame generation running, which one.
+/// `amd_framegen`: `Some(ml)` while FidelityFX's swap chain presents (`ml`: FSR 4's).
+fn with_amd_upscaler(mut lines: Vec<String>, adapter: &str, version: Option<String>, amd_framegen: Option<bool>) -> Vec<String> {
+    let Some(version) = version else { return lines };
+    if !lines.first().is_some_and(|l| l.starts_with("GPU: ")) && !adapter.is_empty() {
+        let name: String = adapter.trim().chars().filter(|c| c.is_ascii_alphanumeric() || " .,:()/-+".contains(*c)).collect();
+        let mut gpu = format!("GPU: {}", name.to_ascii_uppercase());
+        gpu.truncate(52);
+        lines.insert(0, gpu);
+    }
+    let at = usize::from(lines.first().is_some_and(|l| l.starts_with("GPU: ")));
+    let version: String = version.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(12).collect();
+    lines.insert(at, format!("UPSCALING: AMD FSR {version} (F1 > UPSCALER)"));
+    if let Some(ml) = amd_framegen {
+        lines.retain(|l| !l.starts_with("FRAME GEN: FSR 4"));
+        lines.push(if ml { "FRAME GEN: AMD FSR 4 (ML), 2X" } else { "FRAME GEN: AMD FSR 3.1 (NO FSR 4 FG HERE), 2X" }.into());
+    }
+    lines
 }
 
 /// [`notice`] as it is expected at the start, before the swap chain is made
 /// (DLSS Frame Generation where it is supported, else FSR 3 if loaded).
 pub fn notice_at_start() -> Vec<String> {
     let Some(f) = FACTS.get() else { return Vec::new() };
-    notice_of(f, f.dlss_fg_supported, fsr::loaded() && !f.dlss_fg_supported)
+    let lines = notice_of(f, f.dlss_fg_supported, fsr::loaded() && !f.dlss_fg_supported);
+    with_amd_upscaler(lines, &f.adapter, pc_upscaler(), None)
 }
 
 /// Whether either frame-generation backend was actually made available.
@@ -878,6 +905,22 @@ fn wide(path: &Path) -> Vec<u16> {
 /// fetch AMD's FSR 3 files only where DLSS Frame Generation will not run).
 pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
+}
+
+/// PCI vendor id of AMD (ATI) graphics.
+pub const VENDOR_AMD: u32 = 0x1002;
+
+/// The game's card's PCI vendor id and dedicated memory in bytes (AMD fork: an AMD card is
+/// told by its vendor id, 0x1002, not its name; a Ryzen's integrated Radeon by its memory).
+pub fn adapter_vendor() -> Option<(u32, u64)> {
+    let (adapter, _) = game_adapter()?;
+    // SAFETY: a plain DXGI query.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| (d.VendorId, d.DedicatedVideoMemory as u64))
+}
+
+/// A discrete AMD Radeon: AMD's vendor id and 2 GB or more of its own memory.
+pub fn radeon_discrete(vendor: u32, dedicated: u64) -> bool {
+    vendor == VENDOR_AMD && dedicated >= 2 << 30
 }
 
 /// An NVIDIA RTX card's generation, read from its name, as the GeForce
@@ -1193,6 +1236,35 @@ pub fn serving() -> bool {
 /// The last frame DLSS upscaled: its mode, the scene's size, the output's,
 /// the preset and when (for the F3 panel).
 static LAST_UPSCALE: std::sync::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// AMD fork: the AMD FSR upscaler that serves the title's FidelityFX calls on the host
+/// (`victory_hle::modules::fidelityfx::pc`): its version ("4.1.1") once named.
+static PC_UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The last frame the AMD FSR upscaler upscaled: the scene's size, the output's and when.
+static LAST_PC_UPSCALE: std::sync::Mutex<Option<([u32; 2], [u32; 2], std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// The AMD FSR upscaler is in use, at `version` (the one asked at the start, then the one
+/// the SDK reports for the title's context).
+pub fn note_pc_upscaler(version: &str) {
+    *PC_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(version.to_owned());
+}
+
+/// The AMD FSR upscaler's version, if it serves the title's upscalings.
+pub fn pc_upscaler() -> Option<String> {
+    PC_UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What the AMD FSR upscaler upscaled in the last two seconds: its version, the scene's
+/// size and the output's (for the F3 panel).
+pub(crate) fn pc_upscaled_lately() -> Option<(String, [u32; 2], [u32; 2])> {
+    let (render, output, at) = (*LAST_PC_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (at.elapsed() < std::time::Duration::from_secs(2)).then(|| (pc_upscaler().unwrap_or_else(|| "4".to_owned()), render, output))
+}
+
+/// The upscaling mode a scene of `render` for `output` is, by the FidelityFX ratios.
+pub(crate) fn mode_of_scene(render: [u32; 2], output: [u32; 2]) -> Option<&'static str> {
+    Mode::of_size(render, output).map(Mode::name)
+}
 
 /// What DLSS upscaled in the last two seconds: the mode's name, the scene's
 /// size, the output's and the preset's letter (`None` for the default).
@@ -1541,6 +1613,7 @@ pub fn record_host_upscale(
         }
         if record(&host.list, textures) {
             crate::external::output_written(up.resources[OUTPUT].0);
+            *LAST_PC_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((up.camera.render, up.camera.output, std::time::Instant::now()));
             if fsr::noting() {
                 note(host, &up, id);
             }
@@ -1826,7 +1899,9 @@ fn scene_upscaled_lately() -> bool {
         return false;
     }
     let last = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
-    last.is_some_and(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
+    // (AMD fork: the AMD FSR upscaler's upscalings are the scene's too.)
+    let pc = LAST_PC_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.2);
+    [last, pc].into_iter().flatten().any(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
 }
 
 /// How recent an upscaling of the scene keeps the movie gate open ([`scene_upscaled_lately`]):

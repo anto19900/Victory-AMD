@@ -1230,6 +1230,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_notice_names_the_amd_upscaler() {
+        use super::super::with_amd_upscaler;
+        let shown = |lines: &[String]| {
+            for l in lines {
+                assert!(l.len() <= 52, "{l}");
+                assert!(l.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || b" .,:()/->+!?_=*".contains(&c)), "{l}");
+            }
+        };
+        // No frame generation asked: the card and the upscaler alone.
+        let lines = with_amd_upscaler(Vec::new(), "AMD Radeon RX 7900 XT", Some("4.1.1".into()), None);
+        shown(&lines);
+        assert_eq!(lines, ["GPU: AMD RADEON RX 7900 XT", "UPSCALING: AMD FSR 4.1.1 (F1 > UPSCALER)"]);
+        // AMD's frame generation without FSR 4's providers: FSR 3.1 said, the FSR 4 line gone.
+        let fg = vec!["GPU: AMD RADEON RX 7900 XTX".to_owned(), "FRAME GEN: FSR 4 REQUESTED (EXPERIMENTAL)".to_owned()];
+        let lines = with_amd_upscaler(fg, "AMD Radeon RX 7900 XTX", Some("4.1.1".into()), Some(false));
+        shown(&lines);
+        assert_eq!(lines[1], "UPSCALING: AMD FSR 4.1.1 (F1 > UPSCALER)");
+        assert!(lines.iter().any(|l| l.contains("FSR 3.1")) && !lines.iter().any(|l| l.contains("REQUESTED")));
+        // Not in use: unchanged.
+        assert!(with_amd_upscaler(Vec::new(), "x", None, None).is_empty());
+    }
+
     /// The start's notice: what runs and why, in lines the picture's box and font show.
     #[test]
     fn the_notice_says_what_the_card_does() {

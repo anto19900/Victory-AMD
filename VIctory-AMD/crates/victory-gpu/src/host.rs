@@ -1449,6 +1449,8 @@ fn create() -> anyhow::Result<Host> {
         // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
         // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
         // its device proxy.
+        // AMD fork: AMD Anti-Lag 2 from the driver, on an AMD card (`VICTORY_ANTILAG`).
+        crate::antilag::init(&device, crate::indirect::amd(&device));
         let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
             Some(queue) => queue,
             None => device
@@ -14781,6 +14783,9 @@ impl Host {
                 },
                 video,
             );
+            if crate::streamline::fsr::live_swap_chain() {
+                crate::antilag::rendering_ends();
+            }
             let called = crate::streamline::present_called(&presenting);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             let mut retry = None;
@@ -14797,6 +14802,8 @@ impl Host {
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
+            // The next frame starts here: AMD Anti-Lag 2's delay, before the title polls its input.
+            crate::antilag::frame_starts();
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();

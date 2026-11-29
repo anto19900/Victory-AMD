@@ -8780,8 +8780,14 @@ impl<'a> Lower<'a> {
             return Err("a DPP operand");
         };
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
-        // Quad permutations and DPP8 stay in groups the pixel layout shares.
-        let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
+        // Quad permutations and DPP8 stay in groups the pixel layout shares. A DPP8 spans two
+        // quads: it is quad-local only when each lane picks in its own quad (after DexNom/VIctory
+        // 921d8d3; such a DPP8 in a pixel shader was refused as "outside compute").
+        let quad = match dpp {
+            Dpp::Row { ctrl, .. } => ctrl <= 0xFF,
+            Dpp::Lanes { sel, .. } => dpp8_in_quads(sel),
+        };
+        let dpp8_quad = quad && matches!(dpp, Dpp::Lanes { .. }) && self.s.pixel;
         let mesh_quad = self.s.mesh.is_some() && quad;
         if !mesh_quad {
             self.cross_lane(quad)?;
@@ -8866,6 +8872,8 @@ impl<'a> Lower<'a> {
             Dpp::Row { ctrl, .. } if self.helpers_read(quad) => {
                 Some([0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
             }
+            // A DPP8 whose two quads pick alike: one quad permutation.
+            Dpp::Lanes { sel, .. } if dpp8_quad && self.helpers_read(quad) => dpp8_quad_lanes(sel),
             _ => None,
         };
         let src_active = if fi {
@@ -8877,7 +8885,7 @@ impl<'a> Lower<'a> {
             (Some(in_b), Some(act)) => Some(self.s.m.bin(c, Bin::And, in_b, act)),
             (a, b) => a.or(b),
         };
-        let mut r = if mesh_quad {
+        let mut r = if mesh_quad || (dpp8_quad && quad_lanes.is_none()) {
             self.quad_pick(x, src)
         } else if let Some(lanes) = quad_lanes {
             self.quad_read(x, lanes)
@@ -14071,3 +14079,40 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether DPP8 lane select `sel` (three bits a lane, lanes 0 to 7) keeps every lane's source in
+/// its own quad (lanes 0-3, 4-7).
+pub(crate) fn dpp8_in_quads(sel: u32) -> bool {
+    (0..8).all(|i| ((sel >> (3 * i)) ^ i) & 4 == 0)
+}
+
+/// The quad permutation of a quad-local DPP8 whose two quads pick the same lanes, if they do.
+pub(crate) fn dpp8_quad_lanes(sel: u32) -> Option<[u8; 4]> {
+    let pick = |i: u32| ((sel >> (3 * i)) & 3) as u8;
+    let lanes = [0, 1, 2, 3].map(pick);
+    ([4, 5, 6, 7].map(pick) == lanes).then_some(lanes)
+}
+
+#[cfg(test)]
+mod dpp8_quad_tests {
+    use super::{dpp8_in_quads, dpp8_quad_lanes};
+
+    #[test]
+    fn dpp8_is_quad_local_only_when_no_lane_leaves_its_quad() {
+        // Identity: lane i reads lane i.
+        let identity = 0o76543210;
+        assert!(dpp8_in_quads(identity));
+        assert_eq!(dpp8_quad_lanes(identity), Some([0, 1, 2, 3]));
+        // Swap neighbours in both quads (1 0 3 2 / 5 4 7 6).
+        let swap = 0o67452301;
+        assert!(dpp8_in_quads(swap));
+        assert_eq!(dpp8_quad_lanes(swap), Some([1, 0, 3, 2]));
+        // Broadcast lane 0 of each quad, the second quad differently (lane 5): still quad-local,
+        // but no single permutation.
+        let mixed = 0o55550000;
+        assert!(dpp8_in_quads(mixed));
+        assert_eq!(dpp8_quad_lanes(mixed), None);
+        // Reverse the eight lanes: crosses quads.
+        assert!(!dpp8_in_quads(0o01234567));
+    }
+}

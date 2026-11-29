@@ -42,6 +42,21 @@ e `--set VICTORY_FSR_UPSCALER_VERSION=4.1.2`.
 Secondo la documentazione AMD (tabella delle prestazioni di FSR 4.1.x), una
 RX 7900 XTX esegue il modello INT8 a 3840x2160 in circa 3,1 ms per frame.
 
+## Avvio rapido: `avvia.bat`
+
+Nella radice del repository c'è **`avvia.bat`**: doppio clic e parte.
+
+1. Cerca `victory.exe` accanto a sé o in `VIctory-AMD\target\release`. Se manca
+   e Rust è installato, lo compila da solo. Altrimenti puoi scaricarlo già
+   compilato da GitHub: scheda **Actions**, workflow **VIctory-AMD**, artefatto
+   **victory-amd-windows** (contiene `victory.exe`, `avvia.bat` e gli script).
+2. La prima volta chiede con una finestra dove si trova
+   `game_scarlett_master.exe` e se lo ricorda (`avvia.bat /gioco` per cambiarlo).
+3. Al primo avvio `victory.exe` chiede di scaricare le DLL firmate di AMD.
+
+Le opzioni passano a `victory.exe play`, per esempio
+`avvia.bat --dlss balanced --framegen 2`.
+
 ## Come si usa
 
 1. Compila (su Windows, con Rust 1.98.1 e i Build Tools di Visual Studio):
@@ -81,6 +96,42 @@ log (`%LOCALAPPDATA%\victory\logs\`) contiene
 `the title's upscaler runs on FSR 4.1.1`. Se la scheda non offre la 4.1.1 il
 log lo dice ed elenca i provider disponibili.
 
+## Seconda tornata di migliorie
+
+| Punto | Cosa è stato fatto |
+| --- | --- |
+| CI | `.github/workflows/victory-amd.yml` (radice del repo): compila `victory.exe` su Windows, lo pubblica come artefatto con `avvia.bat`, poi clippy e test. Il workflow Azure non si avvia più per le modifiche a VIctory-AMD |
+| Avvio e F3 | il messaggio iniziale dice `UPSCALING: AMD FSR 4.1.1`, quale frame generation AMD gira (FSR 4 o FSR 3.1) e se Anti-Lag 2 è attivo; il pannello F3 mostra versione, modalità e risoluzioni di FSR. Anche il blocco della frame generation durante i filmati ora riconosce gli upscaling di FSR |
+| Series S | con FSR 4.1.1 le risoluzioni 626, 540 e 360 funzionano (prima solo con DLSS) |
+| Riconoscimento Radeon | tramite vendor ID PCI 0x1002 e memoria dedicata (esclude la grafica integrata dei Ryzen) |
+| Launcher a script | `scripts\play-foxhound.ps1 -Upscaler auto\|fsr4\|dlss`, scarica da solo le DLL AMD |
+| **AMD Anti-Lag 2** | nuovo modulo `antilag.rs`: attivo di default su AMD (`VICTORY_ANTILAG=0` per spegnerlo), segnala la fine del rendering alla frame generation FSR |
+| Memoria / risorse | all'avvio il log riporta la memoria GPU di FSR e quali input richiede; `VICTORY_FSR_SKIP_MASKS=1` non passa le maschere opzionali |
+| Colori | i flag del gioco vengono registrati nel log; `VICTORY_FSR_COLOR=linear\|nonlinear\|hdr\|sdr` li corregge |
+| Diagnostica | `VICTORY_FSR_DEBUG=1` attiva i controlli dell'SDK AMD e ne scrive i messaggi nel log |
+| Fallback | senza upscaler il ripiego usa un filtro Catmull-Rom con anti-ringing invece del bilineare (`VICTORY_FALLBACK_FILTER=bilinear` per tornare indietro) |
+| Validazione | le dispatch con dimensioni oltre il contesto o senza input obbligatori vengono rifiutate prima di arrivare al driver |
+| Wave32/64, RT | già gestiti nell'originale (`set_host_rdna` e `WaveSize`; ray tracing spento di default): nessuna modifica |
+
+### Confronto con DexNom/VIctory
+
+[DexNom/VIctory](https://github.com/DexNom/VIctory) (GPL-3.0, testato su RX
+7900 XTX) e questo progetto discendono entrambi da Marvisak/VIctory. Questa base
+contiene già la maggior parte delle sue correzioni: maschere wave64, lettura
+delle helper lane, blending sui target interi rifiutato dalle Radeon, profilo
+FSR 4K, campionatori nelle varianti di shader, LOD cubemap. Le sue patch non si
+applicano testualmente, perché gli alberi sono divergenti. Riprese a mano:
+
+- **DPP8 nei pixel shader** (da `921d8d3`): un DPP8 che resta nel proprio quad
+  veniva rifiutato ("a cross-lane operation outside compute"); ora si traduce
+  con letture di quad. Test incluso.
+- **Validazione delle dispatch FSR** (da `fidelityfx.rs` di DexNom).
+
+Non ripreso, perché troppo grande o rischioso senza poterlo provare su una
+Radeon: la correzione delle copie verso la CPU sotto intervalli scritti dagli
+shader (`ed0dbfd`), il tracciamento delle pagine scritte dalle view (`cd94d35`)
+e `writeback.rs`.
+
 ## File modificati
 
 - `scripts/get-amd-fsr.ps1`, `Get-AMD-FSR.cmd`: scarica anche l'upscaler FSR 4.1.1 (SDK v2.3.0).
@@ -95,8 +146,9 @@ log lo dice ed elenca i provider disponibili.
 ## Limiti onesti
 
 - Le modifiche sono state compilate per `x86_64-pc-windows-msvc` (`cargo
-  clippy --all-targets`, nessun nuovo warning), ma **non sono state provate su
-  una Radeon reale** né i test sono stati eseguiti (servono Windows e la GPU).
+  clippy --all-targets`, nessun nuovo warning) e i 296 test del traduttore di
+  shader passano, ma **non sono state provate su una Radeon reale**. Gli altri
+  test girano solo su Windows: li esegue il workflow CI.
   Prima prova: leggi il log come indicato sopra.
 - Su Series S e con DLAA valgono gli stessi limiti di memoria del gioco
   descritti nel README originale.

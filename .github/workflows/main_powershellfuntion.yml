@@ -7,6 +7,11 @@ on:
   push:
     branches:
       - main
+    # VIctory-AMD is not part of the Function App: its changes do not deploy it.
+    paths-ignore:
+      - 'VIctory-AMD/**'
+      - 'avvia.bat'
+      - '.github/workflows/victory-amd.yml'
   workflow_dispatch:
 
 env:

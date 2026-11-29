@@ -311,6 +311,15 @@ fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
 
 /// The upscaling line: DLSS's mode and preset, or that the title's own
 /// upscaling runs.
+/// The AMD FSR upscaler's line: its version and the mode its scene is.
+fn amd_upscaler(version: &str, mode: Option<&str>) -> String {
+    let version: String = version.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(12).collect();
+    match mode {
+        Some(mode) => format!("AMD FSR {version}  {mode}").to_uppercase(),
+        None => format!("AMD FSR {version}"),
+    }
+}
+
 fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
     match dlss {
         Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
@@ -333,10 +342,17 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         crate::console::Console::SeriesX => "SERIES X",
     };
     let dlss = crate::streamline::upscaled_lately();
+    // AMD fork: the AMD FSR upscaler's upscalings, where DLSS takes none.
+    let amd = crate::streamline::pc_upscaled_lately().filter(|_| dlss.is_none());
     let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
-    let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
+    let scene = dlss.map(|(_, scene, out, _)| (scene, out)).or_else(|| amd.as_ref().map(|(_, scene, out)| (*scene, *out)));
+    let picture = match scene {
+        Some((scene, out)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
         None => format!("OUTPUT {}", size([output.0, output.1])),
+    };
+    let upscaling = match &amd {
+        Some((version, scene, out)) => amd_upscaler(version, crate::streamline::mode_of_scene(*scene, *out)),
+        None => upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
     };
     let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
     let [cpu, free] = pc_lines(pc);
@@ -344,7 +360,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
         picture,
-        upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        upscaling,
         generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
@@ -750,7 +766,7 @@ fn advice(s: &Sample) -> Vec<String> {
     let gpu_help = if s.rays {
         "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-        "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+        "SET DLSS (FSR 4 MODE) TO BALANCED OR PERFORMANCE IN F1"
     } else if s.framegen < 2 {
         "TURN ON FRAME GENERATION IN F1"
     } else {
@@ -865,7 +881,9 @@ impl Advisor {
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let [budget, used, _, _] = host.video_memory().unwrap_or_default();
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode);
+        let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode).or_else(|| {
+            crate::streamline::pc_upscaled_lately().and_then(|(_, scene, out)| crate::streamline::mode_of_scene(scene, out))
+        });
         let dlss = dlss.and_then(|m| {
             ["quality", "balanced", "performance", "ultraperformance", "dlaa"].into_iter().find(|k| m.eq_ignore_ascii_case(k))
         });

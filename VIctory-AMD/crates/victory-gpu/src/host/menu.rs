@@ -154,7 +154,7 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
+    "OTHERS NEED DLSS OR FSR 4.1.1: 720 QUALITY, 626 BALANCED, 540",
     "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
 ];
 /// The note after the first Enter on it: the second one does it.

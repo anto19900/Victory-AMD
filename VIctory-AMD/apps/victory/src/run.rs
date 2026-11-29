@@ -393,7 +393,9 @@ pub fn run(
     // Generation does: the title renders through its FidelityFX path too.)
     // Series S keeps its established title dimensions. Series X uses the
     // existing startup scale patch only when the host upscaler passed preflight.
-    let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
+    // (AMD fork: on Series S too: AMD FSR 4.1.1 takes the scene sizes the Series S picture row
+    // offers, 1113x626, 960x540 and 640x360, which the title's own FidelityFX does not.)
+    let pc_mode = pc_fsr;
     // AMD FSR 4.1.1 (the PC FidelityFX upscaler) takes any render and output size, as DLSS
     // does: the title's FidelityFX path is kept for it at the mode asked. (Before, it was
     // counted as the title's own shipping FSR4, which takes the Series S sizes only, so on
@@ -405,6 +407,10 @@ pub fn run(
         asked.mode,
     );
     if pc_fsr {
+        // (The start's notice and the F3 panel name it; the SDK's own answer replaces it later.)
+        victory_hle::streamline::note_pc_upscaler(
+            &std::env::var("VICTORY_FSR_UPSCALER_VERSION").ok().filter(|v| !v.trim().is_empty() && !matches!(v.trim(), "default" | "auto" | "newest")).unwrap_or_else(|| victory_hle::modules::fidelityfx::PC_FSR_VERSION.to_owned()),
+        );
         println!(
             "upscaling      AMD FSR {} (PC FidelityFX upscaler, {} mode); FSR frame generation {}",
             std::env::var("VICTORY_FSR_UPSCALER_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| victory_hle::modules::fidelityfx::PC_FSR_VERSION.to_owned()),
