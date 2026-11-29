@@ -17022,6 +17022,65 @@ mod refresh_tests {
         }
     }
 
+    /// The title writes a constant under a range an earlier list of the
+    /// submission declared as written by shaders (`Step::GpuWrite`): the
+    /// refresh before the submission runs still brings it to the copy, a
+    /// shader's write still goes back, and a title write made after the
+    /// refresh is not undone, not even one that puts back the value the
+    /// range held when it was declared. Of write-watched memory, a view and
+    /// memory nothing watches; for a copy with a snapshot and one in the
+    /// card's memory. (After DexNom/VIctory ed0dbfd's test of the same name.)
+    #[test]
+    fn title_writes_under_a_busy_range_are_copied() {
+        let len = 2 * PAGE;
+        for card in [false, true] {
+            for kind in ["watched", "view", "not watched"] {
+                let what = format!("card {card}, {kind} memory");
+                let p = match kind {
+                    "watched" => title(len, false),
+                    "view" => title(len, true),
+                    _ => memory(len) as usize,
+                };
+                let data = memory(len);
+                let copy = Shadow::unbacked(p as u64, data, len as u64, card);
+                let at = |offset: usize| (p + offset) as *mut u8;
+                let _one = one_submission();
+                copy.update(p, len);
+                if card {
+                    copy.take_dirty();
+                }
+                // An earlier list declares all of it as written by shaders.
+                copy.writing(p, len);
+                // SAFETY: (all title reads and writes below) the test's own
+                // memory.
+                unsafe { at(PAGE + 20).write_volatile(0x55) };
+                assert!(copy.update(p + PAGE + 16, 16) > 0, "{what}: the title's write is copied");
+                // SAFETY: the copy's own memory.
+                assert_eq!(unsafe { data.add(PAGE + 20).read() }, 0x55, "{what}: the title's constant reaches the copy");
+                if card {
+                    let dirty = copy.take_dirty();
+                    assert!(dirty.iter().any(|&(a, e)| a <= PAGE + 20 && PAGE + 20 < e), "{what}: it goes up, {dirty:?}");
+                    // (What the card wrote is found on the card: not here.)
+                    continue;
+                }
+                crate::shadow::take_snapshots();
+                // The shaders run: one byte written. The title meanwhile
+                // writes back what was there before.
+                // SAFETY: the copy's own memory.
+                unsafe { data.add(10).write(0xaa) };
+                // SAFETY: as above.
+                unsafe { at(PAGE + 20).write_volatile(0) };
+                copy.copy_back(p, len);
+                copy.copy_back_done(&[(p, p + len)]);
+                // SAFETY: as above.
+                unsafe {
+                    assert_eq!(at(10).read_volatile(), 0xaa, "{what}: the shader's write goes back");
+                    assert_eq!(at(PAGE + 20).read_volatile(), 0, "{what}: the title's later write stays");
+                }
+            }
+        }
+    }
+
     /// Of a copy in the card's memory only the dwords title memory changed go
     /// up, and none beside them, not even between two in 64 bytes; a page
     /// never taken goes up whole.
